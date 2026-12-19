@@ -469,3 +469,6 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 3p
 .sp-list .sp-empty { color: var(--faint); cursor: default; }
 .agent-bar .a-btn { white-space: nowrap; }
 .agent-bar { flex-wrap: nowrap; overflow: hidden; }
+.msg.system.hotkeys { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; }
+.msg.system.hotkeys > div { display: contents; }
+.msg.system.hotkeys kbd { font: 11px var(--mono); color: var(--white); }

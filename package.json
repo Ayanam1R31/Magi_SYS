@@ -1,6 +1,6 @@
 {
   "name": "magi-sys",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "A neoterminal workspace for omp (oh-my-pi) on Windows.",
   "main": "src/main.js",
   "license": "MIT",

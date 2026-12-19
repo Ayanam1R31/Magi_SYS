@@ -29,12 +29,13 @@ Everything you can do in omp's terminal UI, you can do in an Agent pane:
 | Follow-up queue | `Ctrl+Enter` queues a message for when omp finishes; `Alt+Up` pulls it back to edit |
 | Model, thinking level, plan mode | Pickers in the pane's bar; `Ctrl+P` next model, `Alt+M` open the model list, `Shift+Tab` next thinking level, `Ctrl+T` thinking on/off |
 | Status line | Under the message box: model, thinking, context used, cost, plan limits (5 h / 7 d), folder |
-| Resume past sessions | **sessions** opens omp's saved conversations for this folder (or all folders); click one to continue it |
+| `/resume` | `/resume` (or **sessions**) lists omp's saved conversations for this folder, or all folders; click one, or type to filter and press `Enter`. `/resume <words or id>` jumps straight to a match |
+| `/new`, `/fork`, `/copy`, `/hotkeys` | New session, fork this one, copy omp's last answer, list the keys |
 | Branch a conversation | **fork** copies the conversation into a new session |
 | Images and files | Paste an image, drop files on the pane, **+ attach**, or type `@` to pick a file from the folder |
 | `!cmd` / `!!cmd` | Runs the command with omp's shell. `!` adds the output to your next message; `!!` only shows it |
 | Questions from omp (its ask tool, plan approval) | A form card with choices and text fields |
-| `/` commands | Completion menu as you type `/` |
+| `/` commands | Completion menu as you type `/`, with omp's commands plus the ones above that only omp's terminal handles itself |
 | History, `Ctrl+R` | `Up` / `Down` step through earlier messages; `Ctrl+R` searches them |
 | Retry, tool detail, transcript search | `F5` or `Alt+R` retries; `Ctrl+O` or **tools:** switches tool output between concise, detailed and hidden; `Alt+/` finds text |
 | Compaction and retries | Shown as notes in the transcript |

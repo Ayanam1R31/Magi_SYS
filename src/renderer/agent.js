@@ -30,12 +30,38 @@
   let seq = 0;
   const HISTORY_KEY = 'magi.agent.history';
   const TOOLVIEW_KEY = 'magi.agent.toolView';
+  const LABELS_KEY = 'magi.agent.sessionLabels'; // sessionId -> first message, for sessions omp left untitled
+  const labels = (() => { try { return JSON.parse(localStorage.getItem(LABELS_KEY)) || {}; } catch { return {}; } })();
+  const rememberLabel = (sessionId, text) => {
+    if (!sessionId || !text || labels[sessionId]) return;
+    labels[sessionId] = text.replace(/\s+/g, ' ').trim().slice(0, 120);
+    const ids = Object.keys(labels);
+    if (ids.length > 2000) ids.slice(0, ids.length - 2000).forEach((id) => delete labels[id]);
+    try { localStorage.setItem(LABELS_KEY, JSON.stringify(labels)); } catch {}
+  };
   const TOOL_VIEWS = ['concise', 'detailed', 'hidden'];
 
   const KIND_GLYPH = {
     read: '◇', edit: '✎', delete: '✕', move: '⇄', search: '⌕', execute: '$',
     think: '∴', fetch: '↓', switch_mode: '⇋', other: '·',
   };
+  // Commands omp's terminal UI handles itself; over ACP omp doesn't offer them, so this pane does.
+  const LOCAL_COMMANDS = [
+    { name: 'resume', description: 'Pick up a past session (add an id or words to jump straight to it)', hint: '[session id or search]' },
+    { name: 'new', description: 'Start a new session' },
+    { name: 'fork', description: 'Copy this conversation into a new session' },
+    { name: 'copy', description: "Copy omp's last answer" },
+    { name: 'hotkeys', description: 'Show keyboard shortcuts' },
+  ];
+  const HOTKEYS = [
+    ['Enter', 'send; while omp works, steer the running turn'], ['Ctrl+Enter', 'queue a follow-up (approves a pending permission when the box is empty)'],
+    ['Alt+Up', 'take the last queued message back'], ['Esc', 'stop the turn'], ['Shift+Enter / Ctrl+J', 'newline'],
+    ['Up / Down', 'message history'], ['Ctrl+R', 'search history'], ['F5 / Alt+R', 'retry the last message'],
+    ['Ctrl+P / Alt+M', 'next model / model list'], ['Shift+Tab / Ctrl+T', 'next thinking level / thinking on-off'],
+    ['Ctrl+O', 'expand or collapse tool output'], ['Alt+/', 'find in transcript'], ['Alt+PgUp / Alt+PgDn', 'jump between your messages'],
+    ['Ctrl+Home / Ctrl+End', 'top / bottom'], ['Ctrl+U / Ctrl+K / Ctrl+Y', 'delete to line start / end, paste it back'],
+    ['Alt+Shift+C', 'copy the message box'], ['/', 'commands'], ['@', 'attach a file from the folder'], ['!cmd / !!cmd', 'run a shell command, with / without sharing the output'],
+  ];
   const STATUS_TEXT = { pending: 'queued', in_progress: 'running', completed: 'done', failed: 'failed' };
 
   const loadHistory = () => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch { return []; } };
@@ -53,6 +79,8 @@
     const home = p.match(/^[A-Za-z]:\\Users\\[^\\]+/);
     return home ? '~' + p.slice(home[0].length).replace(/\\/g, '/') : p.replace(/\\/g, '/');
   };
+  // omp's session ids start with a timestamp, so the random tail is what tells them apart.
+  const shortId = (id) => String(id || '').replace(/-/g, '').slice(-8);
   const nameOfUri = (u) => decodeURIComponent(String(u || '').replace(/^[a-z]+:\/+/i, '').split(/[\\/]/).pop() || u);
 
   class AgentBlock {
@@ -161,6 +189,12 @@
       this.$('.sp-close').addEventListener('click', () => this.closeSessions());
       this.el.querySelectorAll('.sp-scope').forEach((b) => b.addEventListener('click', () => this.openSessions(b.dataset.scope)));
       this.$('.sp-filter').addEventListener('input', () => this._drawSessions());
+      this.$('.sp-filter').addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const first = this._matchingSessions()[0];
+        if (first && first.sessionId !== this.sessionId) this.loadSession(first);
+      });
       const find = this.$('.agent-find input');
       find.addEventListener('input', () => this._find(0));
       find.addEventListener('keydown', (e) => {
@@ -300,7 +334,7 @@
           if (error) { this._sys(`could not fork: ${errText}`, 'err'); this._setStatus('ready', 'live'); return; }
           this.sessionId = result.sessionId;
           if (result.configOptions) this._renderOptions(result.configOptions);
-          this._sys(`forked into a new session ${result.sessionId.slice(0, 8)}: everything above is shared history, new messages go to the fork`);
+          this._sys(`forked into a new session ${shortId(result.sessionId)}: everything above is shared history, new messages go to the fork`);
           this._setStatus('ready', 'live');
           return this._syncSend();
         case 'session/prompt':
@@ -461,7 +495,7 @@
       }
       this.sessionId = params.sessionId;
       if (result && result.configOptions) this._renderOptions(result.configOptions);
-      this._sys(`resumed session ${params.sessionId.slice(0, 8)} · ${shortPath(params.cwd)}`);
+      this._sys(`resumed session ${shortId(params.sessionId)} · ${shortPath(params.cwd)}`);
       this._setStatus('ready', 'live');
       this._syncSend();
       this._refreshLimits();
@@ -478,7 +512,7 @@
       this._renderOptions(s.configOptions || []);
       const v = this.agentInfo && this.agentInfo.version ? ` v${this.agentInfo.version}` : '';
       this.log.querySelector('.empty-agent')?.remove();
-      this._sys(`omp${v} · session ${s.sessionId.slice(0, 8)} · ${this.opts.cwd}`);
+      this._sys(`omp${v} · session ${shortId(s.sessionId)} · ${this.opts.cwd}`);
       this._setStatus('ready', 'live');
       this.opts.onTitle && this.opts.onTitle('omp');
       this._syncSend();
@@ -567,8 +601,36 @@
       const text = this.input.value.trim();
       if (this.busy && !text && !this.attachments.length) return this.cancel();
       if (text.startsWith('!')) return this._takeInput() && this.runBang(text);
+      const local = text.match(/^\/(\S+)\s*([\s\S]*)$/);
+      if (local && LOCAL_COMMANDS.some((c) => c.name === local[1]) && !this.attachments.length) {
+        this._takeInput();
+        return this.runLocal(local[1], local[2].trim());
+      }
       if (this.busy) return this.steer();
       return this.submit();
+    }
+
+    runLocal(name, arg) {
+      switch (name) {
+        case 'resume': return this.openSessions(undefined, arg);
+        case 'new': return this.newSession();
+        case 'fork': return this.fork();
+        case 'copy': {
+          const last = [...this.log.querySelectorAll('.msg.assistant')].pop();
+          const text = this.current && this.current.kind === 'assistant' ? this.current.text : last ? last.innerText : '';
+          if (!text) return this._sys('nothing to copy yet');
+          navigator.clipboard.writeText(text);
+          return this._sys("copied omp's last answer");
+        }
+        case 'hotkeys': {
+          const d = this._sys('');
+          d.classList.add('hotkeys');
+          d.innerHTML = HOTKEYS.map(([k, v]) => `<div><kbd>${esc(k)}</kbd><span>${esc(v)}</span></div>`).join('');
+          this.log.scrollTop = this.log.scrollHeight;
+          return d;
+        }
+        default: return undefined;
+      }
     }
 
     // Take the editor's text and attachments, clearing the editor.
@@ -677,6 +739,7 @@
     _promptSent(params, tag) {
       const prompt = (params && params.prompt) || [];
       if (!tag) this.lastPrompt = prompt;
+      rememberLabel(params && params.sessionId, prompt.filter((c) => c.type === 'text').map((c) => c.text).join(' '));
       this._userMsg(prompt, tag);
       this.current = null;
       if (!tag) {
@@ -885,10 +948,15 @@
       const caret = this.input.selectionStart;
       const before = v.slice(0, caret);
       const slash = v.match(/^\/(\S*)$/);
-      if (slash && this.commands.length) {
+      if (slash) {
         const q = slash[1].toLowerCase();
-        const items = this.commands.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
-          .map((c) => ({ label: `/${c.name}`, desc: c.description || (c.input && c.input.hint) || '', value: c.name }));
+        const local = new Set(LOCAL_COMMANDS.map((c) => c.name));
+        const all = [...LOCAL_COMMANDS, ...this.commands.filter((c) => !local.has(c.name))];
+        // Commands that start with what was typed come first.
+        const matches = all.filter((c) => c.name.toLowerCase().includes(q))
+          .sort((a, b) => (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)));
+        const items = matches.slice(0, 40)
+          .map((c) => ({ label: `/${c.name}`, desc: c.description || c.hint || (c.input && c.input.hint) || '', value: c.name }));
         return this._openMenu('slash', 'commands', items, (it) => { this.input.value = `/${it.value} `; });
       }
       const at = before.match(/(^|\s)@([^\s@]*)$/);
@@ -953,8 +1021,12 @@
           this._drawMenu();
           return;
         }
-        if (k === 'Tab' || (k === 'Enter' && !e.shiftKey && !ctrl)) { e.preventDefault(); this._pickMenu(menu.sel); return; }
-        if (k === 'Escape') { e.preventDefault(); this._closeMenu(); return; }
+        // Enter on a command that is already typed out in full runs it instead of completing it again.
+        const typedInFull = menu.kind === 'slash' && k === 'Enter' && menu.items[menu.sel] &&
+          this.input.value.trim() === `/${menu.items[menu.sel].value}`;
+        if (typedInFull) this._closeMenu();
+        else if (k === 'Tab' || (k === 'Enter' && !e.shiftKey && !ctrl)) { e.preventDefault(); this._pickMenu(menu.sel); return; }
+        if (k === 'Escape' && this.menu) { e.preventDefault(); this._closeMenu(); return; }
       }
 
       const act = (fn) => { e.preventDefault(); e.stopPropagation(); fn(); };
@@ -1115,9 +1187,11 @@
     // =====================================================================================
     // Session browser
     // =====================================================================================
-    async openSessions(scope) {
+    // `search` (from `/resume <words>`) prefills the filter; a single match opens straight away.
+    async openSessions(scope, search) {
       if (!this.alive) return;
-      this.sessionScope = scope || this.sessionScope || 'cwd';
+      this.sessionScope = scope || (search ? 'cwd' : this.sessionScope) || 'cwd';
+      if (search !== undefined) this.$('.sp-filter').value = search;
       const panel = this.$('.sessions-panel');
       panel.classList.remove('hidden');
       this.el.querySelectorAll('.sp-scope').forEach((b) => b.classList.toggle('on', b.dataset.scope === this.sessionScope));
@@ -1127,30 +1201,44 @@
         const r = this.sessionScope === 'all'
           ? await this.request('_omp/sessions/listAll', { limit: 500 })
           : await this.request('session/list', { cwd: this.opts.cwd });
-        this.sessionList = (r && r.sessions) || [];
+        this.sessionList = ((r && r.sessions) || []).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
       } catch (err) {
         this.sessionList = [];
         this.$('.sp-list').innerHTML = `<li class="sp-empty">could not list sessions: ${esc(err.message)}</li>`;
         return;
       }
-      this._drawSessions();
+      const list = this._drawSessions();
+      if (search) {
+        if (list.length === 1 && list[0].sessionId !== this.sessionId) return this.loadSession(list[0]);
+        if (!list.length && this.sessionScope === 'cwd') return this.openSessions('all', search);
+      }
+      return undefined;
+    }
+
+    _matchingSessions() {
+      const q = this.$('.sp-filter').value.trim().toLowerCase();
+      return (this.sessionList || []).filter((s) => !q || s.sessionId.toLowerCase().includes(q) ||
+        `${s.title || ''} ${labels[s.sessionId] || ''} ${s.cwd || ''}`.toLowerCase().includes(q));
     }
 
     _drawSessions() {
-      const q = this.$('.sp-filter').value.toLowerCase();
-      const list = (this.sessionList || []).filter((s) => !q || `${s.title || ''} ${s.cwd || ''}`.toLowerCase().includes(q));
+      const list = this._matchingSessions();
       const ul = this.$('.sp-list');
-      if (!list.length) { ul.innerHTML = `<li class="sp-empty">${this.sessionList && this.sessionList.length ? 'nothing matches' : 'no sessions here yet'}</li>`; return; }
+      if (!list.length) {
+        ul.innerHTML = `<li class="sp-empty">${this.sessionList && this.sessionList.length ? 'nothing matches' : 'no sessions here yet'}${this.sessionScope === 'cwd' ? ' · try all folders' : ''}</li>`;
+        return list;
+      }
       ul.innerHTML = list.slice(0, 300).map((s, i) => `
         <li data-i="${i}" class="${s.sessionId === this.sessionId ? 'current' : ''}">
-          <span class="sp-name">${esc(s.title || 'untitled session')}</span>
-          <span class="sp-meta">${s.sessionId === this.sessionId ? 'open here · ' : ''}${esc(ago(s.updatedAt))}${this.sessionScope === 'all' ? ' · ' + esc(shortPath(s.cwd)) : ''}</span>
+          <span class="sp-name">${esc(s.title || labels[s.sessionId] || 'untitled session')}</span>
+          <span class="sp-meta">${s.sessionId === this.sessionId ? 'open here · ' : ''}${esc(ago(s.updatedAt))}${s._meta && s._meta.messageCount ? ` · ${s._meta.messageCount} messages` : ''} · ${esc(shortId(s.sessionId))}${this.sessionScope === 'all' ? ' · ' + esc(shortPath(s.cwd)) : ''}</span>
         </li>`).join('');
       ul.querySelectorAll('li[data-i]').forEach((li) => li.addEventListener('click', () => {
         const s = list[+li.dataset.i];
         if (s.sessionId === this.sessionId) { this.closeSessions(); return; }
         this.loadSession(s);
       }));
+      return list;
     }
 
     closeSessions() { this.$('.sessions-panel').classList.add('hidden'); this.input.focus(); }
