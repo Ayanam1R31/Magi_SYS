@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function on(channel, fn) {
   const h = (_e, ...args) => fn(...args);
@@ -32,9 +32,22 @@ contextBridge.exposeInMainWorld('magi', {
     onData: (fn) => on('pty:data', fn),
     onExit: (fn) => on('pty:exit', fn),
   },
+  shell: {
+    run: (opts) => ipcRenderer.invoke('shell:run', opts),
+    kill: (runId) => ipcRenderer.send('shell:kill', runId),
+    onData: (fn) => on('shell:data', fn),
+    onExit: (fn) => on('shell:exit', fn),
+  },
+  files: {
+    list: (cwd, query) => ipcRenderer.invoke('fs:list', { cwd, query }),
+    read: (cwd, file) => ipcRenderer.invoke('fs:read', { cwd, file }),
+    pick: (cwd) => ipcRenderer.invoke('dialog:pickFiles', cwd),
+    pathOf: (file) => { try { return webUtils.getPathForFile(file); } catch { return ''; } },
+  },
   acp: {
     start: (opts) => ipcRenderer.invoke('acp:start', opts),
     send: (id, line) => ipcRenderer.send('acp:send', id, line),
+    note: (id, note) => ipcRenderer.send('acp:note', id, note),
     onMessage: (fn) => on('acp:msg', fn),
     onStderr: (fn) => on('acp:stderr', fn),
     onExit: (fn) => on('acp:exit', fn),

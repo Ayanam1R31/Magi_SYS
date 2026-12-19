@@ -1,11 +1,13 @@
 // MAGI_SYS — main process
 // Owns the window. Terminals and omp sessions live in the daemon (src/daemon.js), which keeps
 // running after the window closes; this process connects to it and relays to the UI.
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { spawn } = require('child_process');
 const { DaemonClient } = require('./daemon-client');
+const { resolveExe } = require('./daemon-common');
 
 // MAGI_PROFILE=name gives a fully separate profile (settings, daemon, sessions). Used for testing.
 if (process.env.MAGI_PROFILE) {
@@ -136,6 +138,103 @@ ipcMain.handle('acp:start', async (_e, { id, cwd, args, meta }) => {
   return r.ok ? { ok: true } : r;
 });
 ipcMain.on('acp:send', (_e, id, line) => daemon.cast('acp.send', { id, line }));
+ipcMain.on('acp:note', (_e, id, note) => daemon.cast('acp.note', { id, note }));
+
+// ---------- !commands: run through omp's own bash engine, like omp's terminal UI does ----------
+const shells = new Map();
+ipcMain.handle('shell:run', (_e, { runId, command, cwd }) => {
+  try {
+    const child = spawn(resolveExe(settings.ompPath || 'omp'), ['bash', '-c', command], {
+      cwd: cwd && fs.existsSync(cwd) ? cwd : settings.cwd,
+      env: { ...process.env, NO_COLOR: '1' },
+      windowsHide: true,
+    });
+    shells.set(runId, child);
+    const out = (d) => send('shell:data', runId, d.toString('utf8'));
+    child.stdout.on('data', out);
+    child.stderr.on('data', out);
+    child.on('error', (err) => { shells.delete(runId); send('shell:exit', runId, String(err.message || err)); });
+    child.on('close', (code) => { shells.delete(runId); send('shell:exit', runId, code); });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+ipcMain.on('shell:kill', (_e, runId) => { const c = shells.get(runId); if (c) { try { c.kill(); } catch {} } });
+
+// ---------- files, for @mentions and attachments ----------
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.hg', '.svn', 'dist', 'build', 'out', '.next', '.venv', 'venv', '__pycache__', 'target', '.cache']);
+const fileIndex = new Map(); // cwd -> { at, files }
+function listFiles(cwd) {
+  const hit = fileIndex.get(cwd);
+  if (hit && Date.now() - hit.at < 20000) return hit.files;
+  const files = [];
+  const walk = (dir, rel, depth) => {
+    if (files.length >= 8000 || depth > 12) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (files.length >= 8000) return;
+      if (e.name.startsWith('.') && e.name !== '.github' && e.name !== '.env.example') { if (e.isDirectory()) continue; }
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) { files.push(r + '/'); walk(path.join(dir, e.name), r, depth + 1); } }
+      else files.push(r);
+    }
+  };
+  // Never index a whole home folder or drive root: too big, and not a project.
+  const root = path.parse(cwd).root;
+  if (cwd !== root && path.resolve(cwd) !== path.resolve(os.homedir())) walk(cwd, '', 0);
+  fileIndex.set(cwd, { at: Date.now(), files });
+  return files;
+}
+ipcMain.handle('fs:list', (_e, { cwd, query }) => {
+  const files = listFiles(cwd || settings.cwd);
+  const q = String(query || '').toLowerCase().replace(/\\/g, '/');
+  if (!q) return files.slice(0, 60);
+  const score = (f) => {
+    const l = f.toLowerCase();
+    const base = l.slice(l.lastIndexOf('/', l.length - 2) + 1);
+    if (base.startsWith(q)) return 0;
+    if (l.startsWith(q)) return 1;
+    if (base.includes(q)) return 2;
+    if (l.includes(q)) return 3;
+    let j = 0;
+    for (let i = 0; i < l.length && j < q.length; i++) if (l[i] === q[j]) j++;
+    return j === q.length ? 4 : 99;
+  };
+  return files.map((f) => [score(f), f]).filter(([s]) => s < 99)
+    .sort((a, b) => a[0] - b[0] || a[1].length - b[1].length).slice(0, 60).map(([, f]) => f);
+});
+
+const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' };
+const MAX_TEXT = 512 * 1024;
+const MAX_IMAGE = 8 * 1024 * 1024;
+function readForPrompt(full) {
+  const st = fs.statSync(full);
+  if (st.isDirectory()) return { ok: false, error: 'is a folder' };
+  const ext = path.extname(full).toLowerCase();
+  const uri = 'file:///' + full.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (IMAGE_TYPES[ext]) {
+    if (st.size > MAX_IMAGE) return { ok: false, error: 'image is larger than 8 MB' };
+    return { ok: true, kind: 'image', name: path.basename(full), path: full, uri, mimeType: IMAGE_TYPES[ext], data: fs.readFileSync(full).toString('base64') };
+  }
+  const buf = fs.readFileSync(full);
+  if (buf.subarray(0, 8000).includes(0)) return { ok: false, error: 'looks like a binary file' };
+  const truncated = buf.length > MAX_TEXT;
+  return { ok: true, kind: 'file', name: path.basename(full), path: full, uri, mimeType: 'text/plain', text: buf.subarray(0, MAX_TEXT).toString('utf8'), truncated, size: st.size };
+}
+ipcMain.handle('fs:read', (_e, { cwd, file }) => {
+  try {
+    const full = path.isAbsolute(file) ? file : path.join(cwd || settings.cwd, file);
+    return readForPrompt(full);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+ipcMain.handle('dialog:pickFiles', async (_e, cwd) => {
+  const r = await dialog.showOpenDialog(win, { title: 'Attach files', defaultPath: cwd || settings.cwd, properties: ['openFile', 'multiSelections'] });
+  return r.canceled ? [] : r.filePaths;
+});
 
 function wireDaemon() {
   daemon.on('event', (m) => {
@@ -163,6 +262,9 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
+    // No application menu: its default accelerators (Ctrl+R reload, Ctrl+= zoom, Ctrl+W close)
+    // would take keys that MAGI_SYS and omp use.
+    Menu.setApplicationMenu(null);
     daemon = new DaemonClient(app.getPath('userData'));
     wireDaemon();
     daemon.ensure().catch(() => {}); // start it early; the UI asks again when it needs it

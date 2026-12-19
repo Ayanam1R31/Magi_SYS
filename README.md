@@ -13,9 +13,31 @@ an animated, dithered pixel gradient.
 
 | Block | Shortcut | What it is |
 | --- | --- | --- |
-| **Agent** | `Ctrl+Shift+A` | omp drawn natively, over ACP (`omp acp`): streamed answers, collapsible thinking, tool-call cards with inline diffs, permission buttons, a model and mode picker, `/` command completion |
+| **Agent** | `Ctrl+Shift+A` | omp drawn natively, over ACP (`omp acp`), with everything the omp terminal has (see below) |
 | **omp terminal** | `Ctrl+Shift+O` | The full omp TUI in an xterm.js pane |
 | **PowerShell** | `Ctrl+Shift+T` | A plain shell pane |
+
+## The Agent pane
+
+Everything you can do in omp's terminal UI, you can do in an Agent pane:
+
+| omp terminal | Agent pane |
+| --- | --- |
+| Streamed answers, thinking, tool calls, diffs | Rendered as markdown, a collapsible *thinking* block, tool cards with inline diffs |
+| Permission prompts | Buttons on the card; `Ctrl+Enter` approves |
+| Steering: type while omp works | `Enter` while omp works injects your message into the running turn (shown as *steered*) |
+| Follow-up queue | `Ctrl+Enter` queues a message for when omp finishes; `Alt+Up` pulls it back to edit |
+| Model, thinking level, plan mode | Pickers in the pane's bar; `Ctrl+P` next model, `Alt+M` open the model list, `Shift+Tab` next thinking level, `Ctrl+T` thinking on/off |
+| Status line | Under the message box: model, thinking, context used, cost, plan limits (5 h / 7 d), folder |
+| Resume past sessions | **sessions** opens omp's saved conversations for this folder (or all folders); click one to continue it |
+| Branch a conversation | **fork** copies the conversation into a new session |
+| Images and files | Paste an image, drop files on the pane, **+ attach**, or type `@` to pick a file from the folder |
+| `!cmd` / `!!cmd` | Runs the command with omp's shell. `!` adds the output to your next message; `!!` only shows it |
+| Questions from omp (its ask tool, plan approval) | A form card with choices and text fields |
+| `/` commands | Completion menu as you type `/` |
+| History, `Ctrl+R` | `Up` / `Down` step through earlier messages; `Ctrl+R` searches them |
+| Retry, tool detail, transcript search | `F5` or `Alt+R` retries; `Ctrl+O` or **tools:** switches tool output between concise, detailed and hidden; `Alt+/` finds text |
+| Compaction and retries | Shown as notes in the transcript |
 
 ## Sessions survive closing the window
 
@@ -45,20 +67,27 @@ The **Default / Plan** picker in an Agent pane is omp's own session mode:
 - **Plan**: read-only. omp can look around (read, search) but makes no changes. It drafts a plan
   as a markdown file, and you review it before switching back to Default to carry it out.
 
-Hover over the picker to see omp's own description of each mode.
+When a plan is ready, omp asks in a form card whether to approve and run it, refine it, or do
+something else. Hover over the picker to see omp's own description of each mode.
 
 ## Keys
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl+Shift+P` (or `Ctrl+K` outside terminals) | Command palette |
+| `Ctrl+Shift+P` (or `Ctrl+K` outside terminals and message boxes) | Command palette |
 | `Ctrl+Shift+N` | New tab |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split the focused pane right / down |
 | `Ctrl+Shift+W` | Close the focused pane (ends its session) |
 | `Ctrl+Tab`, `Ctrl+1…9` | Switch tabs |
 | `Ctrl+=` / `Ctrl+-` | Terminal font size |
 | In terminals: `Ctrl+C` with a selection, right-click | Copy; right-click with no selection pastes |
-| In the Agent: `Enter` / `Shift+Enter` / `Esc` | Send / newline / stop the turn |
+| In the Agent: `Enter` / `Shift+Enter` / `Esc` | Send (or steer while omp works) / newline / stop the turn |
+| In the Agent: `Ctrl+Enter`, `Alt+Up` | Queue a follow-up, take the last queued message back |
+| In the Agent: `Ctrl+P`, `Alt+M`, `Shift+Tab`, `Ctrl+T` | Next model, model list, next thinking level, thinking on/off |
+| In the Agent: `Up` / `Down`, `Ctrl+R`, `F5` | History, history search, retry the last message |
+| In the Agent: `Ctrl+O`, `Alt+/`, `Alt+PgUp` / `Alt+PgDn` | Expand tools, find in transcript, jump between your messages |
+| In the Agent: `Ctrl+U` / `Ctrl+K` / `Ctrl+Y`, `Ctrl+J` | Delete to line start / line end, paste it back, newline |
+| In the Agent: `Alt+Shift+C`, `Ctrl+Home` / `Ctrl+End` | Copy the message box, top / bottom of the transcript |
 
 Drag the gaps between panes to resize them. Click **folder** in the sidebar to choose the working
 folder that new panes open in. To turn the pixel animation down or off, run **Motion** from the
@@ -87,8 +116,10 @@ Settings are kept in `%APPDATA%\magi-sys\settings.json` (`cwd`, `ompPath`, `shel
   binaries, so no compiler is needed.
 - **Agent block**: spawns `omp acp` and speaks the
   [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC over stdio):
-  `initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/set_config_option`, and
-  `session/update` streaming. It answers `session/request_permission` with on-screen buttons.
+  sessions (`session/new`, `load`, `list`, `fork`), prompts with text, image and file blocks,
+  `session/update` streaming, permission requests, and `elicitation/create` forms. It also uses
+  omp's own extensions: `_session/steering` for steering, `_omp/usage` for plan limits, and
+  `_omp/sessions/listAll` for the all-folders session list. `!` commands run on `omp bash`.
 - **Pixel field** (`src/renderer/pixelfield.js`): a low-resolution canvas scaled up with
   `image-rendering: pixelated`. Each pixel re-rolls its dither threshold on its own staggered clock,
   which makes the shimmer. It renders a planet limb, a fading strip and a band, in an
@@ -119,7 +150,6 @@ which is handy for testing. `MAGI_DEBUG=1` prints renderer console output. `MAGI
 
 ## Roadmap
 
-- Resume and list past omp sessions from the sidebar (ACP `session/list` / `session/load`), including after a reboot
 - A tray icon showing the daemon and its running sessions
 - Files, Git and Board blocks
 - Packaged installer (`electron-builder`)

@@ -199,6 +199,12 @@ const CASTS = {
     if (s && s.kind === 'pty' && s.alive && cols > 0 && rows > 0) { try { s.proc.resize(cols, rows); } catch {} }
   },
   'acp.send': ({ id, line }) => sendToAgent(id, line),
+  // Things the window shows in an agent transcript that omp never sees (e.g. !command output),
+  // kept so a reattaching window can show them too.
+  'acp.note': ({ id, note }) => {
+    const s = sessions.get(id);
+    if (s && s.kind === 'acp' && typeof note === 'string') record(s, 'n', note);
+  },
 };
 
 // ---------- server ----------

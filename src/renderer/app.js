@@ -266,6 +266,7 @@
       cwd,
       fontSize: state.fontSize,
       onTitle: (t) => setPaneTitle(pane, t),
+      onCwd: (c) => { pane.cwd = c; el.querySelector('.ph-cwd').textContent = shortPath(c); saveLayout(); },
       onState: (s) => { pane.state = s; renderPaneList(); },
     };
     if (kind === 'agent') pane.block = new window.AgentBlock(body, hooks);
@@ -455,7 +456,9 @@
         n: () => newTab(), d: () => focused() && split(focused(), 'row'), e: () => focused() && split(focused(), 'col'),
         w: () => focused() && closePane(focused()) }[k];
     } else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
-      if (k === 'k' && !inTerminal) act = openPalette;
+      // Ctrl+K stays omp's "delete to end of line" inside an agent's message box.
+      const inComposer = !!(document.activeElement && document.activeElement.closest('.agent-composer'));
+      if (k === 'k' && !inTerminal && !inComposer) act = openPalette;
       else if (k === 'tab') act = () => cycle(1);
       else if (k === '=' || k === '+') act = () => setFontSize(state.fontSize + 1);
       else if (k === '-') act = () => setFontSize(state.fontSize - 1);

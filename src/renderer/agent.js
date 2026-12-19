@@ -1,16 +1,36 @@
 // AgentBlock — omp drawn natively, spoken to over ACP (Agent Client Protocol, JSON-RPC 2.0 on stdio).
+//
 // The omp process lives in the MAGI_SYS daemon, which also records every message both ways.
-// A window that reattaches replays that record through the same handlers to rebuild the pane.
+// A window that reattaches replays that record through the same handlers to rebuild the pane,
+// so everything drawn here is derived from protocol traffic (plus a few recorded "notes").
+//
+// What omp's terminal UI offers, and where it lives here:
+//   steering while omp works (Enter) ........ `_session/steering`, omp's own extension
+//   follow-up queue (Ctrl+Enter), dequeue ... kept here, sent when the turn ends
+//   model / thinking / mode pickers ......... ACP config options; Ctrl+P, Shift+Tab, Ctrl+T, Alt+M
+//   context, cost, plan limits .............. `usage_update` and `_omp/usage`
+//   resume / fork past sessions ............. `session/list`, `_omp/sessions/listAll`, `session/load`, `session/fork`
+//   images and files, @mentions ............. image and embedded-resource prompt blocks
+//   !cmd / !!cmd ............................ run on `omp bash`; `!` output goes into the next message
+//   omp's questions (ask tool, plan approval)  `elicitation/create` forms
+//   history, Ctrl+R, F5 retry, Ctrl+O, Alt+/ search, Alt+PgUp/PgDn ... below, in _keys()
 (function () {
   const md = window.MagiMarkdown;
   const esc = md.escape;
   const clients = new Map();
+  window.__magiAgents = clients; // for debugging from devtools
+  const shellRuns = new Map(); // runId -> AgentBlock
 
   window.magi.acp.onMessage((id, line, seq) => { const c = clients.get(id); if (c) c._event('msg', line, seq); });
   window.magi.acp.onStderr((id, text, seq) => { const c = clients.get(id); if (c) c._event('stderr', text, seq); });
   window.magi.acp.onExit((id, code, seq) => { const c = clients.get(id); if (c) c._event('exit', code, seq); });
+  window.magi.shell.onData((runId, data) => { const c = shellRuns.get(runId); if (c) c._bangData(runId, data); });
+  window.magi.shell.onExit((runId, code) => { const c = shellRuns.get(runId); if (c) c._bangExit(runId, code); });
 
   let seq = 0;
+  const HISTORY_KEY = 'magi.agent.history';
+  const TOOLVIEW_KEY = 'magi.agent.toolView';
+  const TOOL_VIEWS = ['concise', 'detailed', 'hidden'];
 
   const KIND_GLYPH = {
     read: '◇', edit: '✎', delete: '✕', move: '⇄', search: '⌕', execute: '$',
@@ -18,11 +38,28 @@
   };
   const STATUS_TEXT = { pending: 'queued', in_progress: 'running', completed: 'done', failed: 'failed' };
 
+  const loadHistory = () => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch { return []; } };
+  const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+  const ago = (iso) => {
+    const s = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (!isFinite(s)) return '';
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+  };
+  const shortPath = (p) => {
+    if (!p) return '';
+    const home = p.match(/^[A-Za-z]:\\Users\\[^\\]+/);
+    return home ? '~' + p.slice(home[0].length).replace(/\\/g, '/') : p.replace(/\\/g, '/');
+  };
+  const nameOfUri = (u) => decodeURIComponent(String(u || '').replace(/^[a-z]+:\/+/i, '').split(/[\\/]/).pop() || u);
+
   class AgentBlock {
     constructor(host, opts) {
       this.id = opts.sessionId || `acp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${seq++}`;
-      this.opts = opts; // { sessionId?, cwd, onTitle, onState }
-      this.queue = null;
+      this.opts = opts; // { sessionId?, cwd, onTitle, onState, onCwd }
+      this.queue = null;      // daemon events held back while reattaching
       this.lastSeq = 0;
       this.rpcId = 1;
       this.pending = new Map();
@@ -30,40 +67,76 @@
       this.commands = [];
       this.stderrTail = '';
       this.busy = false;
-      this.current = null; // { kind: 'assistant'|'thought', el, text }
+      this.current = null;    // streaming block: { kind: 'assistant'|'thought'|'user', el, text }
+      this.followUps = [];    // messages queued to send after the current turn
+      this.attachments = [];  // pending for the next message
+      this.history = loadHistory();
+      this.histPos = -1;
+      this.killRing = '';
+      this.toolView = localStorage.getItem(TOOLVIEW_KEY) || 'concise';
+      this.usage = null;
+      this.limits = null;
+      this.lastPrompt = null;
+      this.bangs = new Map();
       this._build(host);
       clients.set(this.id, this);
       if (opts.sessionId) this.attach(); else this.start();
     }
 
-    // ---------- DOM ----------
+    // =====================================================================================
+    // DOM
+    // =====================================================================================
     _build(host) {
       const el = document.createElement('div');
-      el.className = 'agent';
+      el.className = `agent tools-${this.toolView}`;
       el.innerHTML = `
         <div class="agent-bar">
           <span class="dot"></span>
           <span class="a-status">starting omp…</span>
-          <select class="a-model" title="Model" disabled></select>
-          <select class="a-mode" title="Mode" disabled></select>
+          <span class="a-opts"></span>
           <span class="spacer"></span>
-          <button class="a-btn a-new" title="Start a fresh omp session">new session</button>
+          <button class="a-btn a-tools" title="Tool activity: concise, detailed or hidden (Ctrl+O expands all)"></button>
+          <button class="a-btn a-sessions" title="Browse and resume past omp sessions">sessions</button>
+          <button class="a-btn a-fork" title="Fork this conversation into a new session">fork</button>
+          <button class="a-btn a-new" title="Start a fresh omp session">new</button>
+        </div>
+        <div class="agent-find hidden">
+          <input placeholder="Find in transcript" spellcheck="false" />
+          <span class="f-count"></span>
+          <button class="a-btn f-prev" title="Previous (Shift+Enter)">↑</button>
+          <button class="a-btn f-next" title="Next (Enter)">↓</button>
+          <button class="a-btn f-close" title="Close (Esc)">×</button>
         </div>
         <div class="agent-log" tabindex="-1">
           <div class="empty-agent"><div class="big">π</div>omp is waking up in <span class="a-cwd"></span></div>
         </div>
         <div class="agent-plan hidden"></div>
+        <div class="agent-queue hidden"></div>
         <form class="agent-composer">
-          <div class="slash-menu hidden"><ul></ul></div>
+          <div class="slash-menu hidden"><div class="m-title"></div><ul></ul></div>
+          <div class="attach-row hidden"></div>
           <div class="composer-box">
-            <textarea rows="1" placeholder="Ask omp anything   ·   / for commands" spellcheck="false"></textarea>
+            <textarea rows="1" placeholder="Ask omp anything   ·   / commands   ·   @ files   ·   ! shell" spellcheck="false"></textarea>
             <div class="composer-row">
-              <span>Enter send · Shift+Enter newline · Esc stop</span>
+              <button type="button" class="a-btn a-attach" title="Attach files or images (or paste / drop them)">+ attach</button>
+              <span class="c-hint"></span>
               <span class="spacer"></span>
               <button type="submit" class="send-btn" disabled>send</button>
             </div>
           </div>
-        </form>`;
+        </form>
+        <div class="agent-status"></div>
+        <div class="sessions-panel hidden">
+          <div class="sp-head">
+            <span class="sp-title">omp sessions</span>
+            <button class="a-btn sp-scope" data-scope="cwd">this folder</button>
+            <button class="a-btn sp-scope" data-scope="all">all folders</button>
+            <span class="spacer"></span>
+            <button class="a-btn sp-close" title="Close (Esc)">×</button>
+          </div>
+          <input class="sp-filter" placeholder="Filter by title or folder" spellcheck="false" />
+          <ul class="sp-list"></ul>
+        </div>`;
       host.appendChild(el);
       this.el = el;
       this.$ = (s) => el.querySelector(s);
@@ -72,26 +145,46 @@
       this.sendBtn = this.$('.send-btn');
       this.$('.a-cwd').textContent = this.opts.cwd;
 
-      this.$('form').addEventListener('submit', (e) => { e.preventDefault(); this.busy ? this.cancel() : this.submit(); });
-      this.input.addEventListener('input', () => { this._autogrow(); this._slash(); this._syncSend(); });
-      this.input.addEventListener('keydown', (e) => this._keys(e));
+      this.$('form').addEventListener('submit', (e) => { e.preventDefault(); this._primary(); });
+      this.input.addEventListener('input', () => { this.histPos = -1; this._autogrow(); this._popupForInput(); this._syncSend(); });
+      this.input.addEventListener('paste', (e) => this._paste(e));
+      this.input.addEventListener('blur', () => setTimeout(() => { if (!this.el.contains(document.activeElement)) this._closeMenu(); }, 150));
+      el.addEventListener('keydown', (e) => this._keys(e));
+      el.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); el.classList.add('dropping'); } });
+      el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('dropping'); });
+      el.addEventListener('drop', (e) => this._drop(e));
       this.$('.a-new').addEventListener('click', () => this.newSession());
-      this.$('.a-model').addEventListener('change', (e) => this.setOption('model', e.target.value));
-      this.$('.a-mode').addEventListener('change', (e) => this.setOption('mode', e.target.value));
+      this.$('.a-fork').addEventListener('click', () => this.fork());
+      this.$('.a-sessions').addEventListener('click', () => this.openSessions());
+      this.$('.a-tools').addEventListener('click', () => this.setToolView(TOOL_VIEWS[(TOOL_VIEWS.indexOf(this.toolView) + 1) % TOOL_VIEWS.length]));
+      this.$('.a-attach').addEventListener('click', () => this.pickFiles());
+      this.$('.sp-close').addEventListener('click', () => this.closeSessions());
+      this.el.querySelectorAll('.sp-scope').forEach((b) => b.addEventListener('click', () => this.openSessions(b.dataset.scope)));
+      this.$('.sp-filter').addEventListener('input', () => this._drawSessions());
+      const find = this.$('.agent-find input');
+      find.addEventListener('input', () => this._find(0));
+      find.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); this._find(e.shiftKey ? -1 : 1); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.closeFind(); }
+      });
+      this.$('.f-next').addEventListener('click', () => this._find(1));
+      this.$('.f-prev').addEventListener('click', () => this._find(-1));
+      this.$('.f-close').addEventListener('click', () => this.closeFind());
+      this.setToolView(this.toolView);
+      this._drawStatus();
+      this._hint();
     }
 
     _setStatus(text, state) {
       this.$('.a-status').textContent = text;
-      const dot = this.$('.dot');
-      dot.className = `dot ${state || ''}`;
+      this.$('.dot').className = `dot ${state || ''}`;
       this.opts.onState && this.opts.onState(state === 'busy' ? 'busy' : state === 'dead' ? 'dead' : 'live');
     }
 
     _atBottom() { return this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 80; }
     _append(node) {
       const stick = this._atBottom();
-      const empty = this.log.querySelector('.empty-agent');
-      if (empty) empty.remove();
+      this.log.querySelector('.empty-agent')?.remove();
       this.log.appendChild(node);
       if (stick) this.log.scrollTop = this.log.scrollHeight;
       return node;
@@ -105,62 +198,32 @@
 
     _autogrow() {
       this.input.style.height = 'auto';
-      this.input.style.height = Math.min(220, this.input.scrollHeight) + 'px';
+      this.input.style.height = Math.min(240, this.input.scrollHeight) + 'px';
     }
+
     _syncSend() {
-      this.sendBtn.disabled = !this.busy && (!this.sessionId || !this.input.value.trim());
-      this.sendBtn.textContent = this.busy ? 'stop' : 'send';
-      this.sendBtn.classList.toggle('stop', this.busy);
+      const text = this.input.value.trim();
+      const has = !!text || this.attachments.length > 0;
+      let label = 'send';
+      if (this.busy) label = has ? (text.startsWith('!') ? 'run' : 'steer') : 'stop';
+      else if (text.startsWith('!')) label = 'run';
+      this.sendBtn.textContent = label;
+      this.sendBtn.classList.toggle('stop', label === 'stop');
+      this.sendBtn.disabled = label !== 'stop' && (!has || (!this.sessionId && !text.startsWith('!')));
+      this._hint();
     }
 
-    // ---------- slash commands ----------
-    _slash() {
-      const menu = this.$('.slash-menu');
-      const v = this.input.value;
-      const m = v.match(/^\/(\S*)$/);
-      if (!m || !this.commands.length) { menu.classList.add('hidden'); this.slashSel = -1; return; }
-      const q = m[1].toLowerCase();
-      this.slashItems = this.commands.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 12);
-      if (!this.slashItems.length) { menu.classList.add('hidden'); return; }
-      this.slashSel = Math.min(Math.max(0, this.slashSel ?? 0), this.slashItems.length - 1);
-      menu.querySelector('ul').innerHTML = this.slashItems.map((c, i) =>
-        `<li data-i="${i}" class="${i === this.slashSel ? 'sel' : ''}"><span class="s-name">/${esc(c.name)}</span><span class="s-desc">${esc(c.description || '')}</span></li>`).join('');
-      menu.querySelectorAll('li').forEach((li) => li.addEventListener('mousedown', (e) => {
-        e.preventDefault(); this._pickSlash(+li.dataset.i);
-      }));
-      menu.classList.remove('hidden');
-    }
-    _pickSlash(i) {
-      const c = this.slashItems[i];
-      if (!c) return;
-      this.input.value = `/${c.name} `;
-      this.$('.slash-menu').classList.add('hidden');
-      this.input.focus();
-      this._syncSend();
+    _hint() {
+      const h = this.$('.c-hint');
+      if (!h) return;
+      h.textContent = this.busy
+        ? 'Enter steer · Ctrl+Enter queue · Esc stop'
+        : 'Enter send · Shift+Enter newline · Ctrl+R history · F5 retry';
     }
 
-    _keys(e) {
-      const menuOpen = !this.$('.slash-menu').classList.contains('hidden');
-      if (menuOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-        e.preventDefault();
-        this.slashSel = (this.slashSel + (e.key === 'ArrowDown' ? 1 : -1) + this.slashItems.length) % this.slashItems.length;
-        this._slash();
-        return;
-      }
-      if (menuOpen && e.key === 'Tab') { e.preventDefault(); this._pickSlash(this.slashSel); return; }
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        if (menuOpen && /^\/\S*$/.test(this.input.value)) { this._pickSlash(this.slashSel); return; }
-        if (!this.busy) this.submit();
-        return;
-      }
-      if (e.key === 'Escape') {
-        if (menuOpen) { this.$('.slash-menu').classList.add('hidden'); return; }
-        if (this.busy) { e.preventDefault(); this.cancel(); }
-      }
-    }
-
-    // ---------- JSON-RPC ----------
+    // =====================================================================================
+    // JSON-RPC plumbing (identical for live traffic and daemon replay)
+    // =====================================================================================
     _send(obj) { window.magi.acp.send(this.id, JSON.stringify(obj)); }
     request(method, params) {
       const id = this.rpcId++;
@@ -172,8 +235,8 @@
     notify(method, params) { const m = { jsonrpc: '2.0', method, params }; this._sent(m); this._send(m); }
     respond(id, result) { const m = { jsonrpc: '2.0', id, result }; this._sent(m); this._send(m); }
     respondError(id, code, message) { this._send({ jsonrpc: '2.0', id, error: { code, message } }); }
+    note(obj) { this._noted(obj); window.magi.acp.note(this.id, JSON.stringify(obj)); }
 
-    // Output from the daemon, in order. Anything at or before the reattach snapshot is a duplicate.
     _event(type, payload, seq) {
       if (this.queue) { this.queue.push([type, payload, seq]); return; }
       if (seq !== undefined) { if (seq <= this.lastSeq) return; this.lastSeq = seq; }
@@ -182,19 +245,25 @@
       else this._exit(payload);
     }
 
-    // Something this pane sent to omp, live or replayed.
+    // Something this pane sent to omp.
     _sent(msg) {
       if (msg.method && msg.id !== undefined) {
         this.pending.set(msg.id, { method: msg.method, params: msg.params });
         if (msg.id >= this.rpcId) this.rpcId = msg.id + 1;
-        if (msg.method === 'session/prompt') this._promptSent(msg.params);
-        else if (msg.method === 'session/new') this._setStatus('opening session…', 'busy');
-        return;
+        const p = msg.params || {};
+        switch (msg.method) {
+          case 'session/prompt': return this._promptSent(p, null);
+          case '_session/steering': return this._promptSent(p, 'steered');
+          case 'session/new': return this._setStatus('opening session…', 'busy');
+          case 'session/load': return this._loadStarted(p);
+          case 'session/fork': return this._setStatus('forking…', 'busy');
+          default: return undefined;
+        }
       }
-      if (!msg.method && msg.id !== undefined && msg.result) this._permissionAnswered(msg.id, msg.result);
+      if (!msg.method && msg.id !== undefined && msg.result) this._answered(msg.id, msg.result);
     }
 
-    // Something omp sent, live or replayed.
+    // Something omp sent.
     _line(line) {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
@@ -209,9 +278,11 @@
       }
       if (msg.method && msg.id !== undefined) return this._onRequest(msg);
       if (msg.method === 'session/update') return this._onUpdate(msg.params && msg.params.update);
+      if (msg.method === '$/cancel_request') return this._requestWithdrawn(msg.params && msg.params.requestId);
+      if (msg.method === 'elicitation/complete') return this._closeForms('done');
+      if (msg.method && msg.method.startsWith('_omp/')) return this._ompNotice(msg.method, msg.params || {});
     }
 
-    // What a response means for the screen.
     _result(method, params, result, error) {
       const errText = error && (error.message || JSON.stringify(error));
       switch (method) {
@@ -221,15 +292,34 @@
           return;
         case 'session/new':
           if (error) { this._sys(`could not open a session: ${errText}`, 'err'); this._setStatus('no session', 'dead'); }
-          else this._sessionOpened(result);
+          else this._sessionOpened(result, { fresh: true });
           return;
+        case 'session/load':
+          return this._loadEnded(params, result, errText);
+        case 'session/fork':
+          if (error) { this._sys(`could not fork: ${errText}`, 'err'); this._setStatus('ready', 'live'); return; }
+          this.sessionId = result.sessionId;
+          if (result.configOptions) this._renderOptions(result.configOptions);
+          this._sys(`forked into a new session ${result.sessionId.slice(0, 8)}: everything above is shared history, new messages go to the fork`);
+          this._setStatus('ready', 'live');
+          return this._syncSend();
         case 'session/prompt':
           return this._turnEnded(result, errText);
+        case '_session/steering':
+          if (error || (result && result.outcome === 'failed')) {
+            this._sys(`could not steer: ${errText || result.reason}`, 'err');
+          } else if (result && result.outcome === 'promptRequired' && !this.replaying) {
+            // The turn had already finished: send it as a normal message instead.
+            this.request('session/prompt', { sessionId: this.sessionId, prompt: params.prompt }).catch(() => {});
+          }
+          return;
+        case '_omp/usage':
+          if (!error && result) { this.limits = result.reports || []; this._drawStatus(); }
+          return;
         case 'session/set_config_option':
         case 'session/set_model':
         case 'session/set_mode':
           if (error) {
-            // set_config_option failing just means the fallback is tried next.
             if (method !== 'session/set_config_option') this._sys(`could not change setting: ${errText}`, 'err');
             return;
           }
@@ -240,9 +330,7 @@
       }
     }
 
-    _stderr(text) {
-      this.stderrTail = (this.stderrTail + text).slice(-4000);
-    }
+    _stderr(text) { this.stderrTail = (this.stderrTail + text).slice(-4000); }
 
     _exit(code) {
       if (!this.alive && this.exitShown) return;
@@ -252,6 +340,7 @@
       this.sessionId = null;
       for (const p of this.pending.values()) if (p.reject) p.reject(new Error('omp exited'));
       this.pending.clear();
+      this._closePrompts();
       this._setStatus(`omp exited (${code})`, 'dead');
       if (this.disposed) return;
       const d = this._sys(`omp exited (${code}). `, 'err');
@@ -267,10 +356,11 @@
       this._syncSend();
     }
 
-    // The daemon itself went away: the omp process went with it.
     lost() { if (this.alive) this._exit('daemon stopped'); }
 
-    // ---------- lifecycle ----------
+    // =====================================================================================
+    // Lifecycle
+    // =====================================================================================
     async start() {
       this._setStatus('starting omp…', 'busy');
       this.stderrTail = '';
@@ -285,14 +375,17 @@
       try {
         await this.request('initialize', {
           protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-          clientInfo: { name: 'magi-sys', title: 'MAGI_SYS', version: '0.2.0' },
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            elicitation: { form: {} },
+          },
+          clientInfo: { name: 'magi-sys', title: 'MAGI_SYS', version: '0.3.0' },
         });
         await this.request('session/new', { cwd: this.opts.cwd, mcpServers: [] });
       } catch { /* _result already said what went wrong */ }
     }
 
-    // Reconnect to an omp the daemon kept running while no window was open.
     async attach() {
       this.queue = [];
       this._setStatus('reattaching…', 'busy');
@@ -305,10 +398,13 @@
       this.alive = r.alive;
       if (r.trimmed) this._sys(`${r.trimmed} older streamed updates were trimmed to save memory`);
       for (const e of r.log) {
-        if (e.d === 'o') { try { this._sent(JSON.parse(e.l)); } catch {} }
-        else if (e.d === 'i') this._line(e.l);
-        else if (e.d === 'e') this._stderr(e.l);
-        else if (e.d === 'x') this._exit(e.l);
+        try {
+          if (e.d === 'o') this._sent(JSON.parse(e.l));
+          else if (e.d === 'i') this._line(e.l);
+          else if (e.d === 'e') this._stderr(e.l);
+          else if (e.d === 'x') this._exit(e.l);
+          else if (e.d === 'n') this._noted(JSON.parse(e.l));
+        } catch (err) { console.error('replay', err); }
       }
       this.replaying = false;
       this.lastSeq = r.seq;
@@ -321,7 +417,55 @@
     newSession() {
       if (!this.alive) return this.start();
       if (this.busy) this.cancel();
+      this.followUps = [];
+      this._drawQueue();
       return this.request('session/new', { cwd: this.opts.cwd, mcpServers: [] }).catch(() => {});
+    }
+
+    fork() {
+      if (!this.sessionId) return;
+      if (this.busy) { this._sys('wait for omp to finish (or press Esc) before forking'); return; }
+      this.request('session/fork', { sessionId: this.sessionId, cwd: this.opts.cwd, mcpServers: [] }).catch(() => {});
+    }
+
+    loadSession(s) {
+      if (!this.alive) return;
+      if (this.busy) this.cancel();
+      this.followUps = [];
+      this._drawQueue();
+      this.closeSessions();
+      this.request('session/load', { sessionId: s.sessionId, cwd: s.cwd || this.opts.cwd, mcpServers: [] }).catch(() => {});
+    }
+
+    _loadStarted(p) {
+      this.log.innerHTML = '';
+      this.tools.clear();
+      this.current = null;
+      this.loading = true;
+      this.sessionId = null;
+      this.$('.agent-plan').classList.add('hidden');
+      if (p.cwd && p.cwd !== this.opts.cwd) {
+        this.opts.cwd = p.cwd;
+        this.opts.onCwd && this.opts.onCwd(p.cwd);
+      }
+      this._setStatus('loading session…', 'busy');
+    }
+
+    _loadEnded(params, result, errText) {
+      this.loading = false;
+      this.current = null;
+      if (errText) {
+        this._sys(`could not open that session: ${errText}`, 'err');
+        this._setStatus('no session', 'dead');
+        return;
+      }
+      this.sessionId = params.sessionId;
+      if (result && result.configOptions) this._renderOptions(result.configOptions);
+      this._sys(`resumed session ${params.sessionId.slice(0, 8)} · ${shortPath(params.cwd)}`);
+      this._setStatus('ready', 'live');
+      this._syncSend();
+      this._refreshLimits();
+      if (!this.replaying) { this.log.scrollTop = this.log.scrollHeight; this.input.focus(); }
     }
 
     _sessionOpened(s) {
@@ -329,119 +473,754 @@
       this.sessionId = s.sessionId;
       this.tools.clear();
       this.current = null;
+      this.usage = null;
       this.$('.agent-plan').classList.add('hidden');
       this._renderOptions(s.configOptions || []);
-      if (s.modes && !this.$('.a-mode').options.length) this._renderModes(s.modes);
       const v = this.agentInfo && this.agentInfo.version ? ` v${this.agentInfo.version}` : '';
       this.log.querySelector('.empty-agent')?.remove();
       this._sys(`omp${v} · session ${s.sessionId.slice(0, 8)} · ${this.opts.cwd}`);
       this._setStatus('ready', 'live');
       this.opts.onTitle && this.opts.onTitle('omp');
       this._syncSend();
+      this._drawStatus();
+      this._refreshLimits();
       if (!this.replaying) this.input.focus();
     }
 
+    // =====================================================================================
+    // Settings: model, thinking, mode (and anything else omp offers as a config option)
+    // =====================================================================================
     _renderOptions(options) {
       this.configOptions = options;
-      for (const opt of options) {
-        const sel = opt.id === 'model' || opt.category === 'model' ? this.$('.a-model')
-          : opt.id === 'mode' || opt.category === 'mode' ? this.$('.a-mode') : null;
-        if (!sel || opt.type !== 'select') continue;
-        sel.innerHTML = '';
+      const box = this.$('.a-opts');
+      const order = { model: 0, thought_level: 1, mode: 2 };
+      const sorted = [...options].filter((o) => o.type === 'select')
+        .sort((a, b) => (order[a.category] ?? 9) - (order[b.category] ?? 9));
+      box.innerHTML = '';
+      for (const opt of sorted) {
+        const wrap = document.createElement('label');
+        wrap.className = `a-opt a-opt-${opt.category || opt.id}`;
+        if (opt.category === 'thought_level') wrap.innerHTML = '<span class="o-label">think</span>';
+        const sel = document.createElement('select');
+        sel.dataset.configId = opt.id;
+        sel.dataset.category = opt.category || opt.id;
+        sel.title = `${opt.name || opt.id}\n` + (opt.options || []).map((o) => `${o.name}: ${o.description || o.value}`).join('\n');
         for (const o of opt.options || []) {
-          const el = document.createElement('option');
-          el.value = o.value; el.textContent = o.name; el.title = o.description || '';
-          sel.appendChild(el);
+          const e = document.createElement('option');
+          e.value = o.value; e.textContent = o.name; e.title = o.description || '';
+          sel.appendChild(e);
         }
         sel.value = opt.currentValue;
-        sel.dataset.configId = opt.id;
-        sel.title = (opt.options || []).map((o) => `${o.name}: ${o.description || o.value}`).join('\n');
-        sel.disabled = false;
+        sel.addEventListener('change', () => this.setOption(opt.id, sel.value));
+        wrap.appendChild(sel);
+        box.appendChild(wrap);
       }
+      this._drawStatus();
     }
 
-    _renderModes(modes) {
-      const sel = this.$('.a-mode');
-      sel.innerHTML = '';
-      for (const m of modes.availableModes || []) {
-        const el = document.createElement('option');
-        el.value = m.id; el.textContent = m.name; el.title = m.description || '';
-        sel.appendChild(el);
-      }
-      sel.value = modes.currentModeId;
-      sel.disabled = false;
-    }
+    _select(category) { return this.el.querySelector(`.a-opts select[data-category="${category}"]`); }
 
-    async setOption(kind, value) {
+    async setOption(configId, value) {
       if (!this.sessionId) return;
-      const sel = kind === 'model' ? this.$('.a-model') : this.$('.a-mode');
-      const configId = sel.dataset.configId || kind;
       try {
         await this.request('session/set_config_option', { sessionId: this.sessionId, configId, value });
       } catch {
-        const fallback = kind === 'model'
-          ? ['session/set_model', { sessionId: this.sessionId, modelId: value }]
-          : ['session/set_mode', { sessionId: this.sessionId, modeId: value }];
-        await this.request(...fallback).catch(() => {});
+        const fallback = configId === 'model' ? ['session/set_model', { sessionId: this.sessionId, modelId: value }]
+          : configId === 'mode' ? ['session/set_mode', { sessionId: this.sessionId, modeId: value }] : null;
+        if (fallback) await this.request(...fallback).catch(() => {});
       }
     }
 
     _optionChanged(method, params) {
-      const kind = method === 'session/set_model' ? 'model'
-        : method === 'session/set_mode' ? 'mode'
-        : params.configId === 'model' || params.configId === 'mode' ? params.configId : params.configId;
+      const configId = method === 'session/set_model' ? 'model' : method === 'session/set_mode' ? 'mode' : params.configId;
       const value = params.value ?? params.modelId ?? params.modeId;
-      const sel = kind === 'model' ? this.$('.a-model') : kind === 'mode' ? this.$('.a-mode') : null;
+      const sel = this.el.querySelector(`.a-opts select[data-config-id="${configId}"]`);
       let name = value;
       if (sel) {
         sel.value = value;
         if (sel.selectedOptions[0]) name = sel.selectedOptions[0].textContent;
       }
-      this._sys(`${kind} → ${name}`);
+      const label = sel && sel.dataset.category === 'thought_level' ? 'thinking' : configId;
+      this._sys(`${label} → ${name}`);
+      this._drawStatus();
     }
 
-    submit() {
+    // Step through a picker's options, like omp's Ctrl+P (model) and Shift+Tab (thinking).
+    cycle(category, dir = 1) {
+      const sel = this._select(category);
+      if (!sel || !sel.options.length) return;
+      const i = (sel.selectedIndex + dir + sel.options.length) % sel.options.length;
+      this.setOption(sel.dataset.configId, sel.options[i].value);
+    }
+
+    toggleThinking() {
+      const sel = this._select('thought_level');
+      if (!sel) return;
+      if (sel.value !== 'off') { this.lastThinking = sel.value; this.setOption(sel.dataset.configId, 'off'); }
+      else this.setOption(sel.dataset.configId, this.lastThinking || 'high');
+    }
+
+    // =====================================================================================
+    // Sending: prompts, steering, follow-ups, retry
+    // =====================================================================================
+    _primary() {
       const text = this.input.value.trim();
-      if (!text || !this.sessionId || this.busy) return;
-      this.input.value = '';
-      this._autogrow();
-      this.$('.slash-menu').classList.add('hidden');
-      this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }).catch(() => {});
+      if (this.busy && !text && !this.attachments.length) return this.cancel();
+      if (text.startsWith('!')) return this._takeInput() && this.runBang(text);
+      if (this.busy) return this.steer();
+      return this.submit();
     }
 
-    _promptSent(params) {
-      const text = ((params && params.prompt) || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
-      this._userMsg(text);
-      this.current = null;
+    // Take the editor's text and attachments, clearing the editor.
+    _takeInput() {
+      const text = this.input.value.trim();
+      const atts = this.attachments;
+      if (!text && !atts.length) return null;
+      this.input.value = '';
+      this.attachments = [];
+      this._drawAttachments();
+      this._autogrow();
+      this._closeMenu();
+      this.histPos = -1;
+      if (text) {
+        this.history = this.history.filter((h) => h !== text);
+        this.history.push(text);
+        if (this.history.length > 500) this.history.splice(0, this.history.length - 500);
+        try { localStorage.setItem(HISTORY_KEY, JSON.stringify(this.history)); } catch {}
+      }
+      this._syncSend();
+      return { text, atts };
+    }
+
+    async _blocks({ text, atts }) {
+      // @mentions of files in the working folder travel as their contents, like in omp's terminal.
+      const mentioned = [...text.matchAll(/(^|\s)@([^\s@]+)/g)].map((m) => m[2].replace(/[),.;:]+$/, ''));
+      const have = new Set(atts.map((a) => a.mention));
+      for (const m of mentioned) {
+        if (have.has(m) || m.endsWith('/')) continue;
+        const r = await window.magi.files.read(this.opts.cwd, m);
+        if (r && r.ok) atts.push({ ...r, mention: m });
+      }
+      const blocks = [];
+      if (text) blocks.push({ type: 'text', text });
+      for (const a of atts) {
+        if (a.kind === 'image') blocks.push({ type: 'image', data: a.data, mimeType: a.mimeType, uri: a.uri });
+        else blocks.push({ type: 'resource', resource: { uri: a.uri, mimeType: a.mimeType || 'text/plain', text: a.text } });
+      }
+      return blocks;
+    }
+
+    async submit(taken) {
+      const input = taken || this._takeInput();
+      if (!input || !this.sessionId) return;
+      // Busy from this moment, so a message typed while files are read is steered, not sent twice.
       this.busy = true;
       this._syncSend();
-      this._setStatus('working…', 'busy');
+      const prompt = await this._blocks(input);
+      if (!prompt.length) { this.busy = false; this._syncSend(); return; }
+      this.request('session/prompt', { sessionId: this.sessionId, prompt }).catch(() => {});
+    }
+
+    // Enter while omp works: inject the message into the running turn (omp's steering).
+    async steer() {
+      const input = this._takeInput();
+      if (!input || !this.sessionId) return;
+      const prompt = await this._blocks(input);
+      this.request('_session/steering', { sessionId: this.sessionId, prompt, _meta: { steering: { queue: 'steering' } } }).catch(() => {});
+    }
+
+    // Ctrl+Enter: hold the message until omp finishes, then send it.
+    queueFollowUp() {
+      const input = this._takeInput();
+      if (!input) return;
+      if (!this.busy) { this.submit(input); return; }
+      this.followUps.push(input);
+      this._drawQueue();
+    }
+
+    // Alt+Up: pull the last queued message back into the editor.
+    dequeue() {
+      const item = this.followUps.pop();
+      if (!item) return false;
+      this.input.value = item.text;
+      this.attachments = item.atts;
+      this._drawAttachments();
+      this._drawQueue();
+      this._autogrow();
+      this._syncSend();
+      this.input.focus();
+      return true;
+    }
+
+    _drawQueue() {
+      const box = this.$('.agent-queue');
+      if (!this.followUps.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+      box.classList.remove('hidden');
+      box.innerHTML = `<div class="q-title">queued, sent when omp finishes · Alt+Up to edit</div>` +
+        this.followUps.map((f, i) => `<div class="q-row"><span class="q-text">${esc(f.text || '(attachments)')}</span>${f.atts.length ? `<span class="q-att">+${f.atts.length}</span>` : ''}<button class="a-btn q-x" data-i="${i}" title="Remove">×</button></div>`).join('');
+      box.querySelectorAll('.q-x').forEach((b) => b.addEventListener('click', () => { this.followUps.splice(+b.dataset.i, 1); this._drawQueue(); }));
+    }
+
+    // F5 / Alt+R: send the last message again (stopping the current turn first if needed).
+    retry() {
+      if (!this.lastPrompt || !this.sessionId) return;
+      if (this.busy) { this.retryAfterCancel = this.lastPrompt; this.cancel(); return; }
+      this.request('session/prompt', { sessionId: this.sessionId, prompt: this.lastPrompt }).catch(() => {});
+    }
+
+    cancel() {
+      if (!this.sessionId) return;
+      this.notify('session/cancel', { sessionId: this.sessionId });
+      this._closePrompts(true);
+    }
+
+    _promptSent(params, tag) {
+      const prompt = (params && params.prompt) || [];
+      if (!tag) this.lastPrompt = prompt;
+      this._userMsg(prompt, tag);
+      this.current = null;
+      if (!tag) {
+        this.busy = true;
+        this._syncSend();
+        this._setStatus('working…', 'busy');
+      }
     }
 
     _turnEnded(result, errText) {
       const reason = result && result.stopReason;
       if (reason && reason !== 'end_turn') this._sys(`stopped: ${reason.replace(/_/g, ' ')}`);
       if (errText && this.alive) this._sys(`error: ${errText}`, 'err');
+      if (result && result.usage) this.lastTurnUsage = result.usage;
       this.busy = false;
       this.current = null;
-      this._closePermissions();
+      this._closePrompts();
       if (this.alive) this._setStatus('ready', 'live');
+      this._syncSend();
+      this._drawStatus();
+      if (this.replaying) return;
+      this._refreshLimits();
+      if (this.retryAfterCancel) {
+        const p = this.retryAfterCancel;
+        this.retryAfterCancel = null;
+        setTimeout(() => this.request('session/prompt', { sessionId: this.sessionId, prompt: p }).catch(() => {}));
+      } else if (this.followUps.length) {
+        const next = this.followUps.shift();
+        this._drawQueue();
+        setTimeout(() => this.submit(next));
+      }
+    }
+
+    _refreshLimits() {
+      if (this.replaying || !this.alive) return;
+      if (this.limitsAt && Date.now() - this.limitsAt < 60000) return;
+      this.limitsAt = Date.now();
+      this.request('_omp/usage', {}).catch(() => {});
+    }
+
+    // =====================================================================================
+    // !commands, run through `omp bash` like the terminal UI. `!cmd` adds the output to the
+    // next message; `!!cmd` only shows it.
+    // =====================================================================================
+    async runBang(text) {
+      const keep = !text.startsWith('!!');
+      const command = text.replace(/^!!?/, '').trim();
+      if (!command) return;
+      const runId = `${this.id}-sh-${Date.now().toString(36)}`;
+      const card = this._bangCard(command, keep);
+      this.bangs.set(runId, { card, command, keep, out: '' });
+      shellRuns.set(runId, this);
+      const r = await window.magi.shell.run({ runId, command, cwd: this.opts.cwd });
+      if (!r.ok) this._bangExit(runId, r.error);
+    }
+
+    _bangCard(command, keep) {
+      const el = document.createElement('div');
+      el.className = 'tool bang in_progress';
+      el.innerHTML = `<div class="tool-head"><span class="t-kind">!</span><span class="t-title"></span><span class="t-status">running</span></div><div class="tool-body"><pre></pre></div>`;
+      el.querySelector('.t-title').textContent = `${command}${keep ? '' : '   (not shared with omp)'}`;
+      el.querySelector('.tool-head').addEventListener('click', () => el.classList.toggle('collapsed'));
+      this._append(el);
+      return el;
+    }
+
+    _bangData(runId, data) {
+      const b = this.bangs.get(runId);
+      if (!b) return;
+      b.out = (b.out + data).slice(-256 * 1024);
+      const stick = this._atBottom();
+      b.card.querySelector('pre').textContent = b.out;
+      if (stick) this.log.scrollTop = this.log.scrollHeight;
+    }
+
+    _bangExit(runId, code) {
+      const b = this.bangs.get(runId);
+      if (!b) return;
+      this.bangs.delete(runId);
+      shellRuns.delete(runId);
+      b.card.remove();
+      const out = b.out.slice(-64 * 1024);
+      this.note({ type: 'bang', command: b.command, output: out, code, keep: b.keep });
+      if (b.keep) {
+        this.attachments.push({
+          kind: 'shell', name: b.command, uri: `magi://shell/${encodeURIComponent(b.command)}`, mimeType: 'text/plain',
+          text: `$ ${b.command}\n${out}${out.endsWith('\n') ? '' : '\n'}(exit ${code})`,
+        });
+        this._drawAttachments();
+        this._syncSend();
+      }
+    }
+
+    // Notes recorded in the daemon (for replay), drawn the same way live.
+    _noted(n) {
+      if (!n || n.type !== 'bang') return;
+      const el = this._bangCard(n.command, n.keep);
+      el.classList.remove('in_progress');
+      el.classList.add(n.code === 0 ? 'completed' : 'failed');
+      if (this.toolView !== 'detailed' && (n.output || '').length > 1200) el.classList.add('collapsed');
+      el.querySelector('pre').textContent = n.output || '(no output)';
+      el.querySelector('.t-status').textContent = n.code === 0 ? 'done' : `exit ${n.code}`;
+    }
+
+    // =====================================================================================
+    // Attachments: paste, drop, pick, @mention
+    // =====================================================================================
+    async addPath(full) {
+      const r = await window.magi.files.read(this.opts.cwd, full);
+      if (!r || !r.ok) { this._sys(`could not attach ${full}: ${r ? r.error : 'unknown error'}`, 'err'); return; }
+      this.attachments.push(r);
+      this._drawAttachments();
       this._syncSend();
     }
 
-    cancel() {
-      if (!this.sessionId) return;
-      this.notify('session/cancel', { sessionId: this.sessionId });
-      this._closePermissions(true);
+    async pickFiles() {
+      const files = await window.magi.files.pick(this.opts.cwd);
+      for (const f of files) await this.addPath(f);
+      this.input.focus();
     }
 
-    // ---------- rendering of session updates ----------
-    _userMsg(text) {
+    _readImageFile(file) {
+      return new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => {
+          const [, mimeType, data] = String(fr.result).match(/^data:([^;]+);base64,(.*)$/) || [];
+          resolve(data ? { kind: 'image', name: file.name || 'pasted image', mimeType, data, uri: `magi://paste/${Date.now()}` } : null);
+        };
+        fr.onerror = () => resolve(null);
+        fr.readAsDataURL(file);
+      });
+    }
+
+    async _paste(e) {
+      const files = [...(e.clipboardData && e.clipboardData.files || [])];
+      const images = files.filter((f) => f.type.startsWith('image/'));
+      if (!images.length) return;
+      e.preventDefault();
+      for (const f of images) {
+        const a = await this._readImageFile(f);
+        if (a) this.attachments.push(a);
+      }
+      this._drawAttachments();
+      this._syncSend();
+    }
+
+    async _drop(e) {
+      e.preventDefault();
+      this.el.classList.remove('dropping');
+      for (const f of [...e.dataTransfer.files]) {
+        const p = window.magi.files.pathOf(f);
+        if (p) await this.addPath(p);
+        else if (f.type.startsWith('image/')) { const a = await this._readImageFile(f); if (a) this.attachments.push(a); }
+      }
+      this._drawAttachments();
+      this._syncSend();
+      this.input.focus();
+    }
+
+    _drawAttachments() {
+      const row = this.$('.attach-row');
+      if (!this.attachments.length) { row.classList.add('hidden'); row.innerHTML = ''; return; }
+      row.classList.remove('hidden');
+      row.innerHTML = this.attachments.map((a, i) => {
+        const thumb = a.kind === 'image' ? `<img src="data:${a.mimeType};base64,${a.data}" alt="" />` : `<span class="c-glyph">${a.kind === 'shell' ? '!' : '◇'}</span>`;
+        return `<span class="chip" title="${esc(a.path || a.name)}">${thumb}<span class="c-name">${esc(a.name)}</span>${a.truncated ? '<span class="c-warn">truncated</span>' : ''}<button type="button" class="c-x" data-i="${i}" title="Remove">×</button></span>`;
+      }).join('');
+      row.querySelectorAll('.c-x').forEach((b) => b.addEventListener('click', () => {
+        this.attachments.splice(+b.dataset.i, 1);
+        this._drawAttachments();
+        this._syncSend();
+      }));
+    }
+
+    // =====================================================================================
+    // Popup menu: slash commands, @files, history search
+    // =====================================================================================
+    _openMenu(kind, title, items, onPick) {
+      if (!items.length) { this._closeMenu(); return; }
+      this.menu = { kind, items, onPick, sel: 0 };
+      this.$('.slash-menu .m-title').textContent = title;
+      this._drawMenu();
+      this.$('.slash-menu').classList.remove('hidden');
+    }
+    _drawMenu() {
+      const m = this.menu;
+      const ul = this.$('.slash-menu ul');
+      ul.innerHTML = m.items.map((it, i) =>
+        `<li data-i="${i}" class="${i === m.sel ? 'sel' : ''}"><span class="s-name">${esc(it.label)}</span><span class="s-desc">${esc(it.desc || '')}</span></li>`).join('');
+      ul.querySelectorAll('li').forEach((li) => li.addEventListener('mousedown', (e) => { e.preventDefault(); this._pickMenu(+li.dataset.i); }));
+      ul.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+    }
+    _pickMenu(i) {
+      const m = this.menu;
+      if (!m || !m.items[i]) return;
+      this._closeMenu();
+      m.onPick(m.items[i]);
+      this._autogrow();
+      this._syncSend();
+      this.input.focus();
+    }
+    _closeMenu() { this.menu = null; this.$('.slash-menu').classList.add('hidden'); }
+
+    _popupForInput() {
+      const v = this.input.value;
+      const caret = this.input.selectionStart;
+      const before = v.slice(0, caret);
+      const slash = v.match(/^\/(\S*)$/);
+      if (slash && this.commands.length) {
+        const q = slash[1].toLowerCase();
+        const items = this.commands.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
+          .map((c) => ({ label: `/${c.name}`, desc: c.description || (c.input && c.input.hint) || '', value: c.name }));
+        return this._openMenu('slash', 'commands', items, (it) => { this.input.value = `/${it.value} `; });
+      }
+      const at = before.match(/(^|\s)@([^\s@]*)$/);
+      if (at) {
+        const q = at[2];
+        clearTimeout(this.atTimer);
+        this.atTimer = setTimeout(async () => {
+          const files = await window.magi.files.list(this.opts.cwd, q);
+          if (this.input.value.slice(0, this.input.selectionStart) !== before) return;
+          this._openMenu('files', `files in ${this.opts.cwd.split(/[\\/]/).filter(Boolean).pop()}`, files.slice(0, 40).map((f) => ({ label: f, value: f })), (it) => {
+            const start = caret - q.length;
+            const insert = it.value + (it.value.endsWith('/') ? '' : ' ');
+            this.input.value = v.slice(0, start) + insert + v.slice(caret);
+            const pos = start + insert.length;
+            this.input.setSelectionRange(pos, pos);
+            if (it.value.endsWith('/')) this._popupForInput();
+          });
+        }, 60);
+        return undefined;
+      }
+      if (this.menu && this.menu.kind !== 'history') this._closeMenu();
+      return undefined;
+    }
+
+    historySearch() {
+      const q = this.input.value.trim().toLowerCase();
+      const items = [...this.history].reverse().filter((h) => !q || h.toLowerCase().includes(q)).slice(0, 50)
+        .map((h) => ({ label: h.replace(/\s+/g, ' ').slice(0, 140), value: h }));
+      if (!items.length) { this._sys(q ? 'no earlier messages match' : 'no message history yet'); return; }
+      this._openMenu('history', 'history · type to filter, Enter to use', items, (it) => { this.input.value = it.value; });
+    }
+
+    _historyStep(dir) {
+      if (!this.history.length) return false;
+      if (this.histPos === -1) { if (dir > 0) return false; this.draft = this.input.value; this.histPos = this.history.length; }
+      const next = this.histPos + dir;
+      if (next < 0) return true;
+      if (next >= this.history.length) { this.histPos = -1; this.input.value = this.draft || ''; }
+      else { this.histPos = next; this.input.value = this.history[next]; }
+      this._autogrow();
+      this._syncSend();
+      const end = this.input.value.length;
+      this.input.setSelectionRange(end, end);
+      return true;
+    }
+
+    // =====================================================================================
+    // Keys (omp's terminal hotkeys, where they make sense in a window)
+    // =====================================================================================
+    _keys(e) {
+      const inInput = e.target === this.input;
+      const k = e.key;
+      const ctrl = e.ctrlKey || e.metaKey;
+      const menu = this.menu;
+
+      if (!this.$('.sessions-panel').classList.contains('hidden') && k === 'Escape') { e.preventDefault(); this.closeSessions(); return; }
+
+      if (menu && inInput) {
+        if (k === 'ArrowDown' || k === 'ArrowUp') {
+          e.preventDefault();
+          menu.sel = (menu.sel + (k === 'ArrowDown' ? 1 : -1) + menu.items.length) % menu.items.length;
+          this._drawMenu();
+          return;
+        }
+        if (k === 'Tab' || (k === 'Enter' && !e.shiftKey && !ctrl)) { e.preventDefault(); this._pickMenu(menu.sel); return; }
+        if (k === 'Escape') { e.preventDefault(); this._closeMenu(); return; }
+      }
+
+      const act = (fn) => { e.preventDefault(); e.stopPropagation(); fn(); };
+
+      // Approve a pending permission (omp: Ctrl+Enter / Ctrl+Q) when the editor is empty.
+      const pendingPerm = this.log.querySelector('.perm:not(.done)');
+      if (ctrl && (k === 'Enter' || k.toLowerCase() === 'q') && pendingPerm && !this.input.value.trim()) {
+        return act(() => pendingPerm.querySelector('button.primary, button')?.click());
+      }
+
+      if (inInput) {
+        if (k === 'Enter' && !e.shiftKey && !ctrl && !e.altKey && !e.isComposing) return act(() => this._primary());
+        if (ctrl && (k === 'Enter' || k.toLowerCase() === 'q')) return act(() => this.queueFollowUp());
+        if (ctrl && k.toLowerCase() === 'j') return act(() => this._insert('\n'));
+        if (ctrl && !e.shiftKey && k.toLowerCase() === 'u') return act(() => this._kill('start'));
+        if (ctrl && !e.shiftKey && k.toLowerCase() === 'k') return act(() => this._kill('end'));
+        if (ctrl && !e.shiftKey && k.toLowerCase() === 'y') return act(() => this._insert(this.killRing));
+        if (k === 'ArrowUp' && !ctrl && !e.altKey && !e.shiftKey && !this.input.value.slice(0, this.input.selectionStart).includes('\n')) {
+          if (this._historyStep(-1)) { e.preventDefault(); return; }
+        }
+        if (k === 'ArrowDown' && !ctrl && !e.altKey && !e.shiftKey && this.histPos !== -1 && !this.input.value.slice(this.input.selectionEnd).includes('\n')) {
+          if (this._historyStep(1)) { e.preventDefault(); return; }
+        }
+        if (e.shiftKey && k === 'ArrowUp' && !this.input.value && this.followUps.length) return act(() => this.dequeue());
+      }
+
+      if (k === 'Escape') {
+        if (this.bangs.size) return act(() => { for (const id of this.bangs.keys()) window.magi.shell.kill(id); });
+        if (this.busy) return act(() => this.cancel());
+        return undefined;
+      }
+      if (e.altKey && k === 'ArrowUp') return act(() => this.dequeue());
+      const inField = !inInput && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(e.target.tagName);
+      if (e.shiftKey && !ctrl && k === 'Tab' && !inField) return act(() => this.cycle('thought_level', 1));
+      if (ctrl && !e.shiftKey && k.toLowerCase() === 't') return act(() => this.toggleThinking());
+      if (ctrl && !e.shiftKey && k.toLowerCase() === 'p') return act(() => this.cycle('model', 1));
+      if (e.altKey && k.toLowerCase() === 'm') return act(() => { const s = this._select('model'); if (s) { s.focus(); try { s.showPicker(); } catch {} } });
+      if (ctrl && !e.shiftKey && k.toLowerCase() === 'o') return act(() => this.setToolView(this.toolView === 'detailed' ? 'concise' : 'detailed'));
+      if (ctrl && !e.shiftKey && k.toLowerCase() === 'r') return act(() => this.historySearch());
+      if (k === 'F5' || (e.altKey && k.toLowerCase() === 'r')) return act(() => this.retry());
+      if (e.altKey && k === '/') return act(() => this.openFind());
+      if (e.altKey && k === 'PageUp') return act(() => this._jumpPrompt(-1));
+      if (e.altKey && k === 'PageDown') return act(() => this._jumpPrompt(1));
+      if (k === 'PageUp' && !e.altKey) return act(() => { this.log.scrollTop -= this.log.clientHeight * 0.9; });
+      if (k === 'PageDown' && !e.altKey) return act(() => { this.log.scrollTop += this.log.clientHeight * 0.9; });
+      if (ctrl && k === 'ArrowUp') return act(() => { this.log.scrollTop -= 40; });
+      if (ctrl && k === 'ArrowDown') return act(() => { this.log.scrollTop += 40; });
+      if (ctrl && k === 'Home' && (!inInput || !this.input.value)) return act(() => { this.log.scrollTop = 0; });
+      if (ctrl && k === 'End' && (!inInput || !this.input.value)) return act(() => { this.log.scrollTop = this.log.scrollHeight; });
+      if (e.altKey && e.shiftKey && k.toLowerCase() === 'c') return act(() => navigator.clipboard.writeText(this.input.value));
+      if (e.altKey && e.shiftKey && k.toLowerCase() === 'l') return act(() => {
+        const v = this.input.value; const s = v.lastIndexOf('\n', this.input.selectionStart - 1) + 1;
+        const end = v.indexOf('\n', this.input.selectionStart);
+        navigator.clipboard.writeText(v.slice(s, end < 0 ? v.length : end));
+      });
+      return undefined;
+    }
+
+    _insert(text) {
+      if (!text) return;
+      const { selectionStart: s, selectionEnd: e } = this.input;
+      this.input.setRangeText(text, s, e, 'end');
+      this._autogrow();
+      this._syncSend();
+    }
+
+    _kill(dir) {
+      const v = this.input.value;
+      const c = this.input.selectionStart;
+      if (dir === 'start') {
+        const s = v.lastIndexOf('\n', c - 1) + 1;
+        this.killRing = v.slice(s, c);
+        this.input.setRangeText('', s, c, 'end');
+      } else {
+        let e = v.indexOf('\n', c);
+        if (e < 0) e = v.length;
+        if (e === c && e < v.length) e++;
+        this.killRing = v.slice(c, e);
+        this.input.setRangeText('', c, e, 'end');
+      }
+      this._autogrow();
+      this._syncSend();
+    }
+
+    _jumpPrompt(dir) {
+      const prompts = [...this.log.querySelectorAll('.msg.user')];
+      if (!prompts.length) return;
+      const top = this.log.scrollTop + 4;
+      let target;
+      if (dir < 0) target = [...prompts].reverse().find((p) => p.offsetTop < top - 8) || prompts[0];
+      else target = prompts.find((p) => p.offsetTop > top + 8);
+      if (target) this.log.scrollTop = target.offsetTop - 8;
+      else this.log.scrollTop = this.log.scrollHeight;
+    }
+
+    setToolView(v) {
+      this.toolView = v;
+      try { localStorage.setItem(TOOLVIEW_KEY, v); } catch {}
+      this.el.classList.remove(...TOOL_VIEWS.map((t) => `tools-${t}`));
+      this.el.classList.add(`tools-${v}`);
+      this.$('.a-tools').textContent = `tools: ${v}`;
+      if (v === 'detailed') this.log.querySelectorAll('.tool.collapsed').forEach((t) => t.classList.remove('collapsed'));
+      if (v === 'concise') this.log.querySelectorAll('.tool').forEach((t) => { if (!t.querySelector('.diff')) t.classList.add('collapsed'); });
+    }
+
+    // ---------- find in transcript (Alt+/) ----------
+    openFind() {
+      const bar = this.$('.agent-find');
+      bar.classList.remove('hidden');
+      const input = bar.querySelector('input');
+      input.focus();
+      input.select();
+      this._find(0);
+    }
+    closeFind() {
+      this.$('.agent-find').classList.add('hidden');
+      if (window.CSS && CSS.highlights) { CSS.highlights.delete('magi-find'); CSS.highlights.delete('magi-find-current'); }
+      this.input.focus();
+    }
+    _find(step) {
+      const q = this.$('.agent-find input').value.toLowerCase();
+      const count = this.$('.f-count');
+      if (!window.CSS || !CSS.highlights) { count.textContent = ''; return; }
+      if (step === 0 || !this.findRanges || this.findQuery !== q) {
+        this.findQuery = q;
+        this.findRanges = [];
+        this.findIndex = -1;
+        if (q) {
+          const walker = document.createTreeWalker(this.log, NodeFilter.SHOW_TEXT);
+          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            const t = n.nodeValue.toLowerCase();
+            let i = t.indexOf(q);
+            while (i >= 0) {
+              const r = new Range();
+              r.setStart(n, i); r.setEnd(n, i + q.length);
+              this.findRanges.push(r);
+              i = t.indexOf(q, i + q.length);
+            }
+          }
+        }
+        CSS.highlights.set('magi-find', new Highlight(...this.findRanges));
+        if (step === 0) step = 1;
+      }
+      const n = this.findRanges.length;
+      if (!n) { count.textContent = q ? 'no matches' : ''; CSS.highlights.delete('magi-find-current'); return; }
+      this.findIndex = (this.findIndex + step + n) % n;
+      const r = this.findRanges[this.findIndex];
+      CSS.highlights.set('magi-find-current', new Highlight(r));
+      count.textContent = `${this.findIndex + 1} / ${n}`;
+      const el = r.startContainer.parentElement;
+      const det = el && el.closest('details');
+      if (det) det.open = true;
+      const tool = el && el.closest('.tool.collapsed');
+      if (tool) tool.classList.remove('collapsed');
+      if (el) el.scrollIntoView({ block: 'center' });
+    }
+
+    // =====================================================================================
+    // Session browser
+    // =====================================================================================
+    async openSessions(scope) {
+      if (!this.alive) return;
+      this.sessionScope = scope || this.sessionScope || 'cwd';
+      const panel = this.$('.sessions-panel');
+      panel.classList.remove('hidden');
+      this.el.querySelectorAll('.sp-scope').forEach((b) => b.classList.toggle('on', b.dataset.scope === this.sessionScope));
+      this.$('.sp-list').innerHTML = '<li class="sp-empty">loading…</li>';
+      this.$('.sp-filter').focus();
+      try {
+        const r = this.sessionScope === 'all'
+          ? await this.request('_omp/sessions/listAll', { limit: 500 })
+          : await this.request('session/list', { cwd: this.opts.cwd });
+        this.sessionList = (r && r.sessions) || [];
+      } catch (err) {
+        this.sessionList = [];
+        this.$('.sp-list').innerHTML = `<li class="sp-empty">could not list sessions: ${esc(err.message)}</li>`;
+        return;
+      }
+      this._drawSessions();
+    }
+
+    _drawSessions() {
+      const q = this.$('.sp-filter').value.toLowerCase();
+      const list = (this.sessionList || []).filter((s) => !q || `${s.title || ''} ${s.cwd || ''}`.toLowerCase().includes(q));
+      const ul = this.$('.sp-list');
+      if (!list.length) { ul.innerHTML = `<li class="sp-empty">${this.sessionList && this.sessionList.length ? 'nothing matches' : 'no sessions here yet'}</li>`; return; }
+      ul.innerHTML = list.slice(0, 300).map((s, i) => `
+        <li data-i="${i}" class="${s.sessionId === this.sessionId ? 'current' : ''}">
+          <span class="sp-name">${esc(s.title || 'untitled session')}</span>
+          <span class="sp-meta">${s.sessionId === this.sessionId ? 'open here · ' : ''}${esc(ago(s.updatedAt))}${this.sessionScope === 'all' ? ' · ' + esc(shortPath(s.cwd)) : ''}</span>
+        </li>`).join('');
+      ul.querySelectorAll('li[data-i]').forEach((li) => li.addEventListener('click', () => {
+        const s = list[+li.dataset.i];
+        if (s.sessionId === this.sessionId) { this.closeSessions(); return; }
+        this.loadSession(s);
+      }));
+    }
+
+    closeSessions() { this.$('.sessions-panel').classList.add('hidden'); this.input.focus(); }
+
+    // =====================================================================================
+    // Status line: model · thinking · context · cost · plan limits · folder
+    // =====================================================================================
+    _drawStatus() {
+      const el = this.$('.agent-status');
+      if (!el) return;
+      const parts = [];
+      const model = this._select('model');
+      const think = this._select('thought_level');
+      if (model && model.selectedOptions[0]) parts.push(`<span class="st-model">${esc(model.selectedOptions[0].textContent)}</span>`);
+      if (think) parts.push(`<span title="thinking level (Shift+Tab cycles, Ctrl+T toggles)">think ${esc(think.value)}</span>`);
+      if (this.usage && this.usage.size) {
+        const pct = Math.min(100, (this.usage.used / this.usage.size) * 100);
+        const cells = 10;
+        const filled = Math.round((pct / 100) * cells);
+        parts.push(`<span class="st-ctx" title="context: ${this.usage.used.toLocaleString()} of ${this.usage.size.toLocaleString()} tokens"><span class="st-bar">${'▮'.repeat(filled)}${'▯'.repeat(cells - filled)}</span> ${pct < 10 ? pct.toFixed(1) : Math.round(pct)}% of ${fmtTokens(this.usage.size)}</span>`);
+      }
+      if (this.usage && this.usage.cost && this.usage.cost.amount) parts.push(`<span title="spent in this session">$${this.usage.cost.amount.toFixed(this.usage.cost.amount < 1 ? 3 : 2)}</span>`);
+      const reports = (this.limits || []).filter((r) => (r.limits || []).some((l) => l.amount && typeof l.amount.usedFraction === 'number'));
+      for (const rep of reports) {
+        let first = true;
+        for (const l of rep.limits || []) {
+          if (!l.amount || typeof l.amount.usedFraction !== 'number') continue;
+          // With more than one account signed in, name the provider so limits are not mixed up.
+          const provider = String(l.id || rep.provider || '').split(':')[0].replace(/^openai-/, '').replace(/^anthropic$/, 'claude');
+          const label = (reports.length > 1 && first ? provider + ' ' : '') + ((l.window && l.window.id) || l.label);
+          first = false;
+          const resets = l.window && l.window.resetsAt ? `, resets ${new Date(l.window.resetsAt).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : '';
+          const pct = Math.round(l.amount.usedFraction * 100);
+          parts.push(`<span class="st-limit ${pct >= 80 ? 'warn' : ''}" title="${esc(l.label || label)}: ${pct}% used${esc(resets)}">${esc(label)} ${pct}%</span>`);
+        }
+      }
+      if (this.followUps && this.followUps.length) parts.push(`<span>${this.followUps.length} queued</span>`);
+      parts.push(`<span class="st-cwd" title="${esc(this.opts.cwd)}">${esc(shortPath(this.opts.cwd))}</span>`);
+      if (this.title) parts.push(`<span class="st-title">${esc(this.title)}</span>`);
+      el.innerHTML = parts.join('<span class="st-sep">·</span>');
+    }
+
+    // =====================================================================================
+    // Transcript rendering
+    // =====================================================================================
+    _userMsg(prompt, tag) {
       const d = document.createElement('div');
-      d.className = 'msg user';
-      d.textContent = text;
+      d.className = `msg user${tag ? ' ' + tag : ''}`;
+      const text = prompt.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+      if (tag) { const t = document.createElement('span'); t.className = 'u-tag'; t.textContent = tag; d.appendChild(t); }
+      const body = document.createElement('div');
+      body.className = 'u-text';
+      body.textContent = text;
+      d.appendChild(body);
+      const atts = prompt.filter((c) => c.type !== 'text');
+      if (atts.length) {
+        const row = document.createElement('div');
+        row.className = 'u-atts';
+        row.innerHTML = atts.map((c) => {
+          if (c.type === 'image') return `<span class="chip"><img src="data:${esc(c.mimeType)};base64,${c.data}" alt="" /><span class="c-name">image</span></span>`;
+          const uri = c.resource ? c.resource.uri : c.uri;
+          const shell = String(uri).startsWith('magi://shell/');
+          const name = shell ? decodeURIComponent(String(uri).slice('magi://shell/'.length)) : nameOfUri(uri);
+          return `<span class="chip"><span class="c-glyph">${shell ? '!' : '◇'}</span><span class="c-name">${esc(name)}</span></span>`;
+        }).join('');
+        d.appendChild(row);
+      }
       this._append(d);
-      this.log.scrollTop = this.log.scrollHeight;
+      if (!this.replaying) this.log.scrollTop = this.log.scrollHeight;
+      return d;
     }
 
     _stream(kind, text) {
@@ -451,6 +1230,10 @@
           el = document.createElement('details');
           el.className = 'msg thought';
           el.innerHTML = '<summary>thinking</summary><div class="thought-body"></div>';
+        } else if (kind === 'user') {
+          el = document.createElement('div');
+          el.className = 'msg user';
+          el.innerHTML = '<div class="u-text"></div>';
         } else {
           el = document.createElement('div');
           el.className = 'msg assistant';
@@ -465,6 +1248,7 @@
         cur.raf = 0;
         const stick = this._atBottom();
         if (cur.kind === 'thought') cur.el.querySelector('.thought-body').textContent = cur.text;
+        else if (cur.kind === 'user') cur.el.querySelector('.u-text').textContent = cur.text;
         else cur.el.innerHTML = md.render(cur.text);
         if (stick) this.log.scrollTop = this.log.scrollHeight;
       });
@@ -476,33 +1260,57 @@
       switch (u.sessionUpdate) {
         case 'agent_message_chunk': return this._stream('assistant', textOf(u.content));
         case 'agent_thought_chunk': return this._stream('thought', textOf(u.content));
-        case 'user_message_chunk': return; // we already drew it
-        case 'tool_call': this.current = null; return this._tool(u, true);
-        case 'tool_call_update': return this._tool(u, false);
+        // Only a resumed session replays the user's side; live prompts are drawn when sent.
+        case 'user_message_chunk': return this.loading ? this._stream('user', textOf(u.content)) : undefined;
+        case 'tool_call': this.current = null; return this._tool(u);
+        case 'tool_call_update': return this._tool(u);
         case 'plan': return this._plan(u.entries || []);
-        case 'available_commands_update': this.commands = u.availableCommands || []; return;
-        case 'current_mode_update': { const s = this.$('.a-mode'); s.value = u.currentModeId; return; }
+        case 'available_commands_update': this.commands = u.availableCommands || []; return undefined;
+        case 'current_mode_update': {
+          const s = this._select('mode');
+          if (s) s.value = u.currentModeId;
+          return this._drawStatus();
+        }
         case 'config_option_update': return this._renderOptions(u.configOptions || []);
-        case 'session_info_update': if (u.title && this.opts.onTitle) this.opts.onTitle(u.title); return;
-        default: return;
+        case 'usage_update': this.usage = { used: u.used, size: u.size, cost: u.cost }; return this._drawStatus();
+        case 'session_info_update':
+          if (u.title) { this.title = u.title; this.opts.onTitle && this.opts.onTitle(u.title); this._drawStatus(); }
+          return undefined;
+        default: return undefined;
       }
     }
 
-    _tool(u, created) {
+    // omp's own notices: automatic context compaction and request retries.
+    _ompNotice(method, p) {
+      if (method === '_omp/compaction/start') { this._setStatus('compacting context…', 'busy'); this._sys(`compacting context${p.reason ? ` (${p.reason})` : ''}…`); }
+      else if (method === '_omp/compaction/end') {
+        if (p.errorMessage) this._sys(`compaction failed: ${p.errorMessage}`, 'err');
+        else if (!p.skipped && !p.aborted) this._sys(`context compacted${p.tokensBefore ? ` (was ${fmtTokens(p.tokensBefore)} tokens)` : ''}`);
+        if (this.busy) this._setStatus('working…', 'busy');
+      } else if (method === '_omp/retry/start') {
+        this._sys(`retrying${p.attempt ? ` (${p.attempt}${p.maxAttempts ? `/${p.maxAttempts}` : ''})` : ''}${p.errorMessage ? `: ${p.errorMessage}` : ''}`);
+        this._setStatus('retrying…', 'busy');
+      } else if (method === '_omp/retry/end') {
+        if (this.busy) this._setStatus('working…', 'busy');
+      }
+    }
+
+    _tool(u) {
       let t = this.tools.get(u.toolCallId);
       if (!t) {
         const el = document.createElement('div');
         el.className = 'tool collapsed';
         el.innerHTML = '<div class="tool-head"><span class="t-kind"></span><span class="t-title"></span><span class="t-status"></span></div><div class="tool-body"></div>';
-        el.querySelector('.tool-head').addEventListener('click', () => { el.classList.toggle('collapsed'); t.userToggled = true; });
         t = { el, data: {} };
+        el.querySelector('.tool-head').addEventListener('click', () => { el.classList.toggle('collapsed'); t.userToggled = true; });
         this.tools.set(u.toolCallId, t);
         this._append(el);
       }
       for (const k of Object.keys(u)) if (u[k] !== undefined && u[k] !== null) t.data[k] = u[k];
       const d = t.data;
       const status = d.status || 'pending';
-      t.el.className = `tool ${status}${t.el.classList.contains('collapsed') ? ' collapsed' : ''}`;
+      const collapsed = t.el.classList.contains('collapsed');
+      t.el.className = `tool ${status}${collapsed ? ' collapsed' : ''}`;
       t.el.querySelector('.t-kind').textContent = KIND_GLYPH[d.kind] || '·';
       t.el.querySelector('.t-title').textContent = d.title || d.kind || 'tool';
       t.el.querySelector('.t-status').textContent = STATUS_TEXT[status] || status;
@@ -520,13 +1328,18 @@
         pre.textContent = typeof d.rawInput === 'string' ? d.rawInput : JSON.stringify(d.rawInput, null, 2);
         body.appendChild(pre);
       }
-      // Diffs are worth seeing without a click.
-      if ((d.content || []).some((c) => c.type === 'diff') && !t.userToggled) t.el.classList.remove('collapsed');
+      if (!t.userToggled && (this.toolView === 'detailed' || (d.content || []).some((c) => c.type === 'diff'))) t.el.classList.remove('collapsed');
       if (this._atBottom()) this.log.scrollTop = this.log.scrollHeight;
     }
 
     _toolContent(c) {
       if (c.type === 'diff') return this._diff(c);
+      if (c.type === 'content' && c.content && c.content.type === 'image') {
+        const img = document.createElement('img');
+        img.className = 'tool-img';
+        img.src = `data:${c.content.mimeType};base64,${c.content.data}`;
+        return img;
+      }
       const pre = document.createElement('pre');
       if (c.type === 'content' && c.content) {
         pre.textContent = c.content.type === 'text' ? c.content.text
@@ -572,16 +1385,20 @@
       el.classList.remove('hidden');
     }
 
-    // ---------- requests from omp ----------
+    // =====================================================================================
+    // Requests from omp: permission prompts and question forms
+    // =====================================================================================
     _onRequest(msg) {
       if (msg.method === 'session/request_permission') return this._permission(msg);
+      if (msg.method === 'elicitation/create') return this._form(msg);
       if (!this.replaying) this.respondError(msg.id, -32601, `MAGI_SYS does not implement ${msg.method}`);
+      return undefined;
     }
 
     _permission(msg) {
       const p = msg.params || {};
       const tc = p.toolCall || {};
-      if (tc.toolCallId) this._tool(tc, false);
+      if (tc.toolCallId) this._tool(tc);
       const card = document.createElement('div');
       card.className = 'perm';
       card.dataset.rpc = msg.id;
@@ -595,7 +1412,7 @@
       for (const o of p.options || []) {
         const b = document.createElement('button');
         b.textContent = o.name;
-        if (o.kind === 'allow_once') b.classList.add('primary');
+        if (o.kind === 'allow_once') { b.classList.add('primary'); b.title = 'Ctrl+Enter'; }
         b.addEventListener('click', () => {
           this.respond(msg.id, { outcome: { outcome: 'selected', optionId: o.optionId } });
           this.input.focus();
@@ -611,22 +1428,141 @@
       if (first) first.focus();
     }
 
-    _permissionAnswered(id, result) {
+    // omp's questions (its ask tool, plan approval and similar), sent as a JSON-schema form.
+    _form(msg) {
+      const p = msg.params || {};
+      const schema = p.requestedSchema || {};
+      const props = schema.properties || {};
+      const required = new Set(schema.required || []);
+      const card = document.createElement('form');
+      card.className = 'perm form-card';
+      card.dataset.rpc = msg.id;
+      card.dataset.kind = 'form';
+      card.innerHTML = `<div class="perm-title"></div><div class="f-fields"></div><div class="perm-opts"><button type="submit" class="primary">submit</button><button type="button" class="f-decline">skip</button></div>`;
+      card.querySelector('.perm-title').textContent = p.message || 'omp has a question';
+      const fields = card.querySelector('.f-fields');
+      const readers = {};
+      const choicesOf = (s) => (s.oneOf || s.anyOf || (s.enum || []).map((v, i) => ({ const: v, title: (s.enumNames || [])[i] || String(v) })))
+        .filter((o) => o && o.const !== undefined);
+      let n = 0;
+      for (const [name, s] of Object.entries(props)) {
+        const id = `f-${msg.id}-${n++}`;
+        const row = document.createElement('div');
+        row.className = 'f-row';
+        const label = document.createElement('div');
+        label.className = 'f-label';
+        label.textContent = (s.title || name) + (required.has(name) ? '' : ' (optional)');
+        row.appendChild(label);
+        if (s.description) { const h = document.createElement('div'); h.className = 'f-desc'; h.textContent = s.description; row.appendChild(h); }
+        const single = s.type === 'string' && choicesOf(s).length;
+        const multi = s.type === 'array' && s.items && choicesOf(s.items).length;
+        if (single || multi) {
+          const opts = choicesOf(multi ? s.items : s);
+          const box = document.createElement('div');
+          box.className = 'f-choices';
+          opts.forEach((o, i) => {
+            const l = document.createElement('label');
+            l.innerHTML = `<input type="${multi ? 'checkbox' : 'radio'}" name="${id}" value="${i}" /> <span></span>`;
+            l.querySelector('span').textContent = o.title || String(o.const);
+            if ((multi && (s.default || []).includes(o.const)) || (!multi && s.default === o.const)) l.querySelector('input').checked = true;
+            box.appendChild(l);
+          });
+          row.appendChild(box);
+          readers[name] = () => {
+            const picked = [...box.querySelectorAll('input:checked')].map((x) => opts[+x.value].const);
+            return multi ? picked : picked[0];
+          };
+        } else if (s.type === 'boolean') {
+          const l = document.createElement('label');
+          l.innerHTML = '<input type="checkbox" /> <span>yes</span>';
+          if (s.default) l.querySelector('input').checked = true;
+          row.appendChild(l);
+          readers[name] = () => l.querySelector('input').checked;
+        } else if (s.type === 'number' || s.type === 'integer') {
+          const i = document.createElement('input');
+          i.type = 'number';
+          if (s.minimum !== undefined) i.min = s.minimum;
+          if (s.maximum !== undefined) i.max = s.maximum;
+          if (s.type === 'integer') i.step = '1';
+          if (s.default !== undefined) i.value = s.default;
+          row.appendChild(i);
+          readers[name] = () => (i.value === '' ? undefined : Number(i.value));
+        } else {
+          const long = (s.maxLength || 0) > 200 || /note|answer|detail|feedback|description|message/i.test(name + (s.title || ''));
+          const i = document.createElement(long ? 'textarea' : 'input');
+          if (!long) i.type = 'text';
+          i.placeholder = s.placeholder || '';
+          if (s.default !== undefined) i.value = s.default;
+          row.appendChild(i);
+          readers[name] = () => (i.value.trim() === '' ? undefined : i.value);
+        }
+        fields.appendChild(row);
+      }
+      card._readers = readers;
+      card.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const content = {};
+        for (const [name, read] of Object.entries(readers)) {
+          const v = read();
+          if (v !== undefined && !(Array.isArray(v) && !v.length)) content[name] = v;
+        }
+        const missing = [...required].filter((r) => content[r] === undefined);
+        if (missing.length) { card.querySelector('.perm-title').dataset.err = 'answer the required questions first'; card.classList.add('invalid'); return; }
+        this.respond(msg.id, { action: 'accept', content });
+        this.input.focus();
+      });
+      card.querySelector('.f-decline').addEventListener('click', () => { this.respond(msg.id, { action: 'decline' }); this.input.focus(); });
+      this._append(card);
+      this.log.scrollTop = this.log.scrollHeight;
+      this._setStatus('omp is asking you something', 'busy');
+      if (!this.replaying) card.querySelector('input, textarea, button')?.focus();
+    }
+
+    // A response this pane sent to one of omp's requests (live or replayed).
+    _answered(id, result) {
       const card = [...this.log.querySelectorAll('.perm')].find((c) => +c.dataset.rpc === +id);
       if (!card || card.classList.contains('done')) return;
-      const o = result && result.outcome;
-      const chosen = o && o.outcome === 'selected' ? (card._options.find((x) => x.optionId === o.optionId) || {}).name || o.optionId : 'cancelled';
+      let summary;
+      if (card.dataset.kind === 'form') {
+        if (result.action !== 'accept') summary = result.action === 'decline' ? 'skipped' : 'cancelled';
+        else {
+          summary = Object.values(result.content || {}).map((v) => (Array.isArray(v) ? v.join(', ') : String(v))).join(' · ') || 'submitted';
+          // Reflect the answers in the (now read-only) form when replaying.
+          card.querySelectorAll('input, textarea, button').forEach((x) => { x.disabled = true; });
+        }
+      } else {
+        const o = result && result.outcome;
+        summary = o && o.outcome === 'selected' ? (card._options.find((x) => x.optionId === o.optionId) || {}).name || o.optionId : 'cancelled';
+      }
+      this._markDone(card, summary);
+    }
+
+    _markDone(card, summary) {
       card.classList.add('done');
-      card.querySelector('.perm-title').textContent += `  →  ${chosen}`;
+      card.classList.remove('invalid');
+      const t = card.querySelector('.perm-title');
+      t.textContent += `  →  ${summary}`;
       card.querySelector('.perm-opts')?.remove();
+      card.querySelector('.f-fields')?.remove();
       if (this.busy) this._setStatus('working…', 'busy');
     }
 
-    _closePermissions(cancelled) {
+    _requestWithdrawn(requestId) {
+      const card = [...this.log.querySelectorAll('.perm:not(.done)')].find((c) => +c.dataset.rpc === +requestId);
+      if (card) this._markDone(card, 'no longer needed');
+    }
+
+    _closeForms(summary) {
+      this.log.querySelectorAll('.form-card:not(.done)').forEach((c) => this._markDone(c, summary));
+    }
+
+    _closePrompts(cancelled) {
       this.log.querySelectorAll('.perm:not(.done)').forEach((card) => {
-        if (cancelled) this.respond(+card.dataset.rpc, { outcome: { outcome: 'cancelled' } });
-        card.classList.add('done');
-        card.querySelector('.perm-opts')?.remove();
+        if (cancelled && !this.replaying) {
+          if (card.dataset.kind === 'form') this.respond(+card.dataset.rpc, { action: 'cancel' });
+          else this.respond(+card.dataset.rpc, { outcome: { outcome: 'cancelled' } });
+        }
+        if (!card.classList.contains('done')) this._markDone(card, 'cancelled');
       });
     }
 
@@ -636,6 +1572,7 @@
 
     dispose() {
       this.disposed = true;
+      for (const id of this.bangs.keys()) window.magi.shell.kill(id);
       window.magi.session.kill(this.id);
       clients.delete(this.id);
       this.el.remove();
