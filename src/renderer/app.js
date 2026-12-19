@@ -91,7 +91,62 @@
     else activate(state.tabs[Math.min(i, state.tabs.length - 1)]);
   }
 
+  // ---------- layout persistence (kept by the daemon, so a new window can rebuild it) ----------
+  function serialize(node) {
+    if (!node) return null;
+    if (node.type === 'pane') return { type: 'pane', kind: node.kind, sid: node.block.id, cwd: node.cwd, title: node.title };
+    return { type: 'split', dir: node.dir, ratio: node.ratio, a: serialize(node.a), b: serialize(node.b) };
+  }
+  function saveLayout() {
+    if (state.restoring) return;
+    clearTimeout(saveLayout.t);
+    saveLayout.t = setTimeout(() => {
+      const tabs = state.tabs.map((t) => {
+        const ids = [];
+        eachPane(t.root, (p) => ids.push(p.id));
+        return { title: t.title, focused: Math.max(0, ids.indexOf(t.focused)), root: serialize(t.root) };
+      });
+      window.magi.daemon.saveLayout({ v: 1, active: state.tabs.indexOf(state.active), tabs });
+    }, 250);
+  }
+  function deserialize(node) {
+    if (!node) return null;
+    if (node.type === 'pane') return makePane(node.kind, node.cwd, node.sid, node.title);
+    return { type: 'split', dir: node.dir, ratio: node.ratio, a: deserialize(node.a), b: deserialize(node.b) };
+  }
+  async function restore() {
+    const st = await window.magi.daemon.state();
+    if (!st || !st.ok) { status(`daemon unavailable: ${(st && st.error) || 'unknown error'}`); return false; }
+    state.daemon = st;
+    const live = new Set((st.sessions || []).map((x) => x.id));
+    const layout = st.layout;
+    if (!layout || !layout.tabs || !layout.tabs.length) return false;
+    let found = 0;
+    for (const t of layout.tabs) {
+      (function walk(n) { if (!n) return; if (n.type === 'pane') { if (live.has(n.sid)) found++; } else { walk(n.a); walk(n.b); } })(t.root);
+    }
+    if (!found) return false; // nothing survived (the daemon was restarted): start clean
+    state.restoring = true;
+    for (const t of layout.tabs) {
+      const tab = { id: nextId('tab'), title: t.title || 'new tab', root: deserialize(t.root), focused: null, body: document.createElement('div') };
+      tab.body.className = 'tab-body';
+      $('#stage').appendChild(tab.body);
+      state.tabs.push(tab);
+      state.active = tab;
+      renderTab(tab);
+      const ids = [];
+      eachPane(tab.root, (p) => ids.push(p));
+      const f = ids[t.focused] || ids[0];
+      if (f) { tab.focused = f.id; f.el.classList.add('focused'); tab.title = f.title; }
+    }
+    state.restoring = false;
+    activate(state.tabs[Math.min(Math.max(0, layout.active), state.tabs.length - 1)]);
+    status(`reattached ${found} running session${found === 1 ? '' : 's'}`);
+    return true;
+  }
+
   function renderTabs() {
+    saveLayout();
     const nav = $('#tabs');
     nav.innerHTML = '';
     state.tabs.forEach((t, i) => {
@@ -170,6 +225,7 @@
         window.removeEventListener('mousemove', move);
         window.removeEventListener('mouseup', up);
         eachPane(node, (p) => p.block.layout());
+        saveLayout();
       };
       window.addEventListener('mousemove', move);
       window.addEventListener('mouseup', up);
@@ -178,9 +234,9 @@
     return wrap;
   }
 
-  function makePane(kind, cwd) {
+  function makePane(kind, cwd, sessionId, title) {
     const def = BLOCKS[kind];
-    const pane = { type: 'pane', id: nextId('pane'), kind, title: def.title, cwd, state: 'live' };
+    const pane = { type: 'pane', id: nextId('pane'), kind, title: title || def.title, cwd, state: 'live' };
     const el = document.createElement('div');
     el.className = 'pane';
     el.innerHTML = `
@@ -205,6 +261,8 @@
     });
     const body = el.querySelector('.pane-body');
     const hooks = {
+      sessionId,
+      kind,
       cwd,
       fontSize: state.fontSize,
       onTitle: (t) => setPaneTitle(pane, t),
@@ -213,7 +271,7 @@
     if (kind === 'agent') pane.block = new window.AgentBlock(body, hooks);
     else if (kind === 'omp') pane.block = new window.TerminalBlock(body, { ...hooks, file: settings.ompPath || 'omp', args: [] });
     else pane.block = new window.TerminalBlock(body, { ...hooks, file: settings.shell, args: settings.shell.includes('powershell') || settings.shell.includes('pwsh') ? ['-NoLogo'] : [] });
-    setPaneTitle(pane, def.title);
+    setPaneTitle(pane, title || def.title);
     return pane;
   }
 
@@ -336,6 +394,8 @@
     { glyph: '×', label: 'Close pane', key: 'Ctrl+Shift+W', run: () => focused() && closePane(focused()) },
     { glyph: '×', label: 'Close tab', key: '', run: () => closeTab(state.active) },
     { glyph: '⌂', label: 'Change working folder…', key: '', run: pickCwd },
+    { glyph: '↘', label: 'Close window (sessions keep running)', key: '', run: () => window.close() },
+    { glyph: '⏻', label: 'End all sessions and quit', key: '', run: endAll },
     { glyph: 'A', label: 'Font size: larger', key: 'Ctrl+=', run: () => setFontSize(state.fontSize + 1) },
     { glyph: 'a', label: 'Font size: smaller', key: 'Ctrl+-', run: () => setFontSize(state.fontSize - 1) },
     { glyph: '▚', label: 'Motion: full', key: '', run: () => setMotion('full') },
@@ -405,8 +465,24 @@
     if (act) { e.preventDefault(); e.stopPropagation(); act(); }
   }, true);
 
+  async function endAll() {
+    if (!confirm('End every terminal and omp session and quit MAGI_SYS?')) return;
+    state.ending = true;
+    await window.magi.daemon.stop();
+    window.close();
+  }
+
+  window.magi.daemon.onLost(() => {
+    if (state.ending) return;
+    for (const t of state.tabs) eachPane(t.root, (p) => p.block.lost && p.block.lost());
+    status('daemon stopped: sessions ended (Enter in a terminal or "restart" in an agent starts a new one)');
+  });
+  window.magi.daemon.onMismatch(() => {
+    status('the running daemon is from another MAGI_SYS version: use "End all sessions and quit" to update it');
+  });
+
   // ---------- boot ----------
   renderCwd();
-  newTab();
-  status(`${shortPath(state.cwd)}`);
+  if (!(await restore())) newTab();
+  if (!state.tabs.length) newTab();
 })();

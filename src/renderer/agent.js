@@ -1,12 +1,14 @@
 // AgentBlock — omp drawn natively, spoken to over ACP (Agent Client Protocol, JSON-RPC 2.0 on stdio).
+// The omp process lives in the MAGI_SYS daemon, which also records every message both ways.
+// A window that reattaches replays that record through the same handlers to rebuild the pane.
 (function () {
   const md = window.MagiMarkdown;
   const esc = md.escape;
   const clients = new Map();
 
-  window.magi.acp.onMessage((id, line) => { const c = clients.get(id); if (c) c._line(line); });
-  window.magi.acp.onStderr((id, text) => { const c = clients.get(id); if (c) c._stderr(text); });
-  window.magi.acp.onExit((id, code) => { const c = clients.get(id); if (c) c._exit(code); });
+  window.magi.acp.onMessage((id, line, seq) => { const c = clients.get(id); if (c) c._event('msg', line, seq); });
+  window.magi.acp.onStderr((id, text, seq) => { const c = clients.get(id); if (c) c._event('stderr', text, seq); });
+  window.magi.acp.onExit((id, code, seq) => { const c = clients.get(id); if (c) c._event('exit', code, seq); });
 
   let seq = 0;
 
@@ -18,8 +20,10 @@
 
   class AgentBlock {
     constructor(host, opts) {
-      this.id = `acp-${Date.now().toString(36)}-${seq++}`;
-      this.opts = opts; // { cwd, onTitle, onState }
+      this.id = opts.sessionId || `acp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${seq++}`;
+      this.opts = opts; // { sessionId?, cwd, onTitle, onState }
+      this.queue = null;
+      this.lastSeq = 0;
       this.rpcId = 1;
       this.pending = new Map();
       this.tools = new Map();
@@ -29,7 +33,7 @@
       this.current = null; // { kind: 'assistant'|'thought', el, text }
       this._build(host);
       clients.set(this.id, this);
-      this.start();
+      if (opts.sessionId) this.attach(); else this.start();
     }
 
     // ---------- DOM ----------
@@ -160,13 +164,37 @@
     _send(obj) { window.magi.acp.send(this.id, JSON.stringify(obj)); }
     request(method, params) {
       const id = this.rpcId++;
-      this._send({ jsonrpc: '2.0', id, method, params });
-      return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, method }));
+      const msg = { jsonrpc: '2.0', id, method, params };
+      this._sent(msg);
+      this._send(msg);
+      return new Promise((resolve, reject) => Object.assign(this.pending.get(id) || {}, { resolve, reject }));
     }
-    notify(method, params) { this._send({ jsonrpc: '2.0', method, params }); }
-    respond(id, result) { this._send({ jsonrpc: '2.0', id, result }); }
+    notify(method, params) { const m = { jsonrpc: '2.0', method, params }; this._sent(m); this._send(m); }
+    respond(id, result) { const m = { jsonrpc: '2.0', id, result }; this._sent(m); this._send(m); }
     respondError(id, code, message) { this._send({ jsonrpc: '2.0', id, error: { code, message } }); }
 
+    // Output from the daemon, in order. Anything at or before the reattach snapshot is a duplicate.
+    _event(type, payload, seq) {
+      if (this.queue) { this.queue.push([type, payload, seq]); return; }
+      if (seq !== undefined) { if (seq <= this.lastSeq) return; this.lastSeq = seq; }
+      if (type === 'msg') this._line(payload);
+      else if (type === 'stderr') this._stderr(payload);
+      else this._exit(payload);
+    }
+
+    // Something this pane sent to omp, live or replayed.
+    _sent(msg) {
+      if (msg.method && msg.id !== undefined) {
+        this.pending.set(msg.id, { method: msg.method, params: msg.params });
+        if (msg.id >= this.rpcId) this.rpcId = msg.id + 1;
+        if (msg.method === 'session/prompt') this._promptSent(msg.params);
+        else if (msg.method === 'session/new') this._setStatus('opening session…', 'busy');
+        return;
+      }
+      if (!msg.method && msg.id !== undefined && msg.result) this._permissionAnswered(msg.id, msg.result);
+    }
+
+    // Something omp sent, live or replayed.
     _line(line) {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
@@ -174,11 +202,42 @@
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
-        msg.error ? p.reject(Object.assign(new Error(msg.error.message || 'error'), { data: msg.error })) : p.resolve(msg.result);
+        this._result(p.method, p.params || {}, msg.result, msg.error);
+        if (msg.error) { if (p.reject) p.reject(Object.assign(new Error(msg.error.message || 'error'), { data: msg.error })); }
+        else if (p.resolve) p.resolve(msg.result);
         return;
       }
       if (msg.method && msg.id !== undefined) return this._onRequest(msg);
       if (msg.method === 'session/update') return this._onUpdate(msg.params && msg.params.update);
+    }
+
+    // What a response means for the screen.
+    _result(method, params, result, error) {
+      const errText = error && (error.message || JSON.stringify(error));
+      switch (method) {
+        case 'initialize':
+          if (error) { this._sys(`handshake failed: ${errText}`, 'err'); this._setStatus('handshake failed', 'dead'); }
+          else this.agentInfo = (result && result.agentInfo) || {};
+          return;
+        case 'session/new':
+          if (error) { this._sys(`could not open a session: ${errText}`, 'err'); this._setStatus('no session', 'dead'); }
+          else this._sessionOpened(result);
+          return;
+        case 'session/prompt':
+          return this._turnEnded(result, errText);
+        case 'session/set_config_option':
+        case 'session/set_model':
+        case 'session/set_mode':
+          if (error) {
+            // set_config_option failing just means the fallback is tried next.
+            if (method !== 'session/set_config_option') this._sys(`could not change setting: ${errText}`, 'err');
+            return;
+          }
+          if (result && result.configOptions) this._renderOptions(result.configOptions);
+          return this._optionChanged(method, params);
+        default:
+          return undefined;
+      }
     }
 
     _stderr(text) {
@@ -186,10 +245,12 @@
     }
 
     _exit(code) {
+      if (!this.alive && this.exitShown) return;
       this.alive = false;
+      this.exitShown = true;
       this.busy = false;
       this.sessionId = null;
-      for (const p of this.pending.values()) p.reject(new Error('omp exited'));
+      for (const p of this.pending.values()) if (p.reject) p.reject(new Error('omp exited'));
       this.pending.clear();
       this._setStatus(`omp exited (${code})`, 'dead');
       if (this.disposed) return;
@@ -206,51 +267,78 @@
       this._syncSend();
     }
 
+    // The daemon itself went away: the omp process went with it.
+    lost() { if (this.alive) this._exit('daemon stopped'); }
+
     // ---------- lifecycle ----------
     async start() {
       this._setStatus('starting omp…', 'busy');
       this.stderrTail = '';
-      const r = await window.magi.acp.start({ id: this.id, cwd: this.opts.cwd });
+      this.lastSeq = 0;
+      this.pending.clear();
+      this.rpcId = 1;
+      this.sessionId = null;
+      this.exitShown = false;
+      const r = await window.magi.acp.start({ id: this.id, cwd: this.opts.cwd, meta: { kind: 'agent' } });
       if (!r.ok) { this._sys(`could not start omp: ${r.error}`, 'err'); this._setStatus('omp failed to start', 'dead'); return; }
       this.alive = true;
       try {
-        const init = await this.request('initialize', {
+        await this.request('initialize', {
           protocolVersion: 1,
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-          clientInfo: { name: 'magi-sys', title: 'MAGI_SYS', version: '0.1.0' },
+          clientInfo: { name: 'magi-sys', title: 'MAGI_SYS', version: '0.2.0' },
         });
-        this.agentInfo = init.agentInfo || {};
-        await this.newSession(true);
-      } catch (err) {
-        this._sys(`handshake failed: ${err.message}`, 'err');
-        this._setStatus('handshake failed', 'dead');
-      }
+        await this.request('session/new', { cwd: this.opts.cwd, mcpServers: [] });
+      } catch { /* _result already said what went wrong */ }
     }
 
-    async newSession(first) {
-      if (!this.alive) return this.start();
-      if (this.busy) await this.cancel();
-      this._setStatus('opening session…', 'busy');
-      try {
-        const s = await this.request('session/new', { cwd: this.opts.cwd, mcpServers: [] });
-        this.sessionId = s.sessionId;
-        this.tools.clear();
-        this.current = null;
-        if (!first) this.log.innerHTML = '';
-        this.$('.agent-plan').classList.add('hidden');
-        this._renderOptions(s.configOptions || []);
-        if (s.modes && !this.$('.a-mode').options.length) this._renderModes(s.modes);
-        const v = this.agentInfo.version ? ` v${this.agentInfo.version}` : '';
-        this.log.querySelector('.empty-agent')?.remove();
-        this._sys(`omp${v} · session ${s.sessionId.slice(0, 8)} · ${this.opts.cwd}`);
-        this._setStatus('ready', 'live');
-        this.opts.onTitle && this.opts.onTitle('omp');
-        this._syncSend();
-        this.input.focus();
-      } catch (err) {
-        this._sys(`could not open a session: ${err.message}`, 'err');
-        this._setStatus('no session', 'dead');
+    // Reconnect to an omp the daemon kept running while no window was open.
+    async attach() {
+      this.queue = [];
+      this._setStatus('reattaching…', 'busy');
+      const r = await window.magi.session.attach(this.id);
+      const queued = this.queue;
+      this.queue = null;
+      if (!r || r.kind !== 'acp') { this.start(); return; }
+      this.log.innerHTML = '';
+      this.replaying = true;
+      this.alive = r.alive;
+      if (r.trimmed) this._sys(`${r.trimmed} older streamed updates were trimmed to save memory`);
+      for (const e of r.log) {
+        if (e.d === 'o') { try { this._sent(JSON.parse(e.l)); } catch {} }
+        else if (e.d === 'i') this._line(e.l);
+        else if (e.d === 'e') this._stderr(e.l);
+        else if (e.d === 'x') this._exit(e.l);
       }
+      this.replaying = false;
+      this.lastSeq = r.seq;
+      for (const [type, payload, s] of queued) this._event(type, payload, s);
+      if (this.alive) this._setStatus(this.busy ? 'working…' : this.sessionId ? 'ready' : 'starting omp…', this.busy ? 'busy' : 'live');
+      this._syncSend();
+      requestAnimationFrame(() => { this.log.scrollTop = this.log.scrollHeight; });
+    }
+
+    newSession() {
+      if (!this.alive) return this.start();
+      if (this.busy) this.cancel();
+      return this.request('session/new', { cwd: this.opts.cwd, mcpServers: [] }).catch(() => {});
+    }
+
+    _sessionOpened(s) {
+      if (this.sessionId) this.log.innerHTML = ''; // a fresh session replaces the old transcript
+      this.sessionId = s.sessionId;
+      this.tools.clear();
+      this.current = null;
+      this.$('.agent-plan').classList.add('hidden');
+      this._renderOptions(s.configOptions || []);
+      if (s.modes && !this.$('.a-mode').options.length) this._renderModes(s.modes);
+      const v = this.agentInfo && this.agentInfo.version ? ` v${this.agentInfo.version}` : '';
+      this.log.querySelector('.empty-agent')?.remove();
+      this._sys(`omp${v} · session ${s.sessionId.slice(0, 8)} · ${this.opts.cwd}`);
+      this._setStatus('ready', 'live');
+      this.opts.onTitle && this.opts.onTitle('omp');
+      this._syncSend();
+      if (!this.replaying) this.input.focus();
     }
 
     _renderOptions(options) {
@@ -267,6 +355,7 @@
         }
         sel.value = opt.currentValue;
         sel.dataset.configId = opt.id;
+        sel.title = (opt.options || []).map((o) => `${o.name}: ${o.description || o.value}`).join('\n');
         sel.disabled = false;
       }
     }
@@ -276,11 +365,10 @@
       sel.innerHTML = '';
       for (const m of modes.availableModes || []) {
         const el = document.createElement('option');
-        el.value = m.id; el.textContent = m.name;
+        el.value = m.id; el.textContent = m.name; el.title = m.description || '';
         sel.appendChild(el);
       }
       sel.value = modes.currentModeId;
-      sel.dataset.legacy = '1';
       sel.disabled = false;
     }
 
@@ -289,44 +377,59 @@
       const sel = kind === 'model' ? this.$('.a-model') : this.$('.a-mode');
       const configId = sel.dataset.configId || kind;
       try {
-        const r = await this.request('session/set_config_option', { sessionId: this.sessionId, configId, value });
-        if (r && r.configOptions) this._renderOptions(r.configOptions);
+        await this.request('session/set_config_option', { sessionId: this.sessionId, configId, value });
       } catch {
-        try {
-          if (kind === 'model') await this.request('session/set_model', { sessionId: this.sessionId, modelId: value });
-          else await this.request('session/set_mode', { sessionId: this.sessionId, modeId: value });
-        } catch (err) { this._sys(`could not change ${kind}: ${err.message}`, 'err'); }
+        const fallback = kind === 'model'
+          ? ['session/set_model', { sessionId: this.sessionId, modelId: value }]
+          : ['session/set_mode', { sessionId: this.sessionId, modeId: value }];
+        await this.request(...fallback).catch(() => {});
       }
-      this._sys(`${kind} → ${sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : value}`);
     }
 
-    async submit() {
+    _optionChanged(method, params) {
+      const kind = method === 'session/set_model' ? 'model'
+        : method === 'session/set_mode' ? 'mode'
+        : params.configId === 'model' || params.configId === 'mode' ? params.configId : params.configId;
+      const value = params.value ?? params.modelId ?? params.modeId;
+      const sel = kind === 'model' ? this.$('.a-model') : kind === 'mode' ? this.$('.a-mode') : null;
+      let name = value;
+      if (sel) {
+        sel.value = value;
+        if (sel.selectedOptions[0]) name = sel.selectedOptions[0].textContent;
+      }
+      this._sys(`${kind} → ${name}`);
+    }
+
+    submit() {
       const text = this.input.value.trim();
       if (!text || !this.sessionId || this.busy) return;
       this.input.value = '';
       this._autogrow();
       this.$('.slash-menu').classList.add('hidden');
+      this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }).catch(() => {});
+    }
+
+    _promptSent(params) {
+      const text = ((params && params.prompt) || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
       this._userMsg(text);
       this.current = null;
       this.busy = true;
       this._syncSend();
       this._setStatus('working…', 'busy');
-      try {
-        const r = await this.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] });
-        const reason = r && r.stopReason;
-        if (reason && reason !== 'end_turn') this._sys(`stopped: ${reason.replace(/_/g, ' ')}`);
-      } catch (err) {
-        if (this.alive) this._sys(`error: ${err.message}`, 'err');
-      } finally {
-        this.busy = false;
-        this.current = null;
-        this._closePermissions();
-        if (this.alive) this._setStatus('ready', 'live');
-        this._syncSend();
-      }
     }
 
-    async cancel() {
+    _turnEnded(result, errText) {
+      const reason = result && result.stopReason;
+      if (reason && reason !== 'end_turn') this._sys(`stopped: ${reason.replace(/_/g, ' ')}`);
+      if (errText && this.alive) this._sys(`error: ${errText}`, 'err');
+      this.busy = false;
+      this.current = null;
+      this._closePermissions();
+      if (this.alive) this._setStatus('ready', 'live');
+      this._syncSend();
+    }
+
+    cancel() {
       if (!this.sessionId) return;
       this.notify('session/cancel', { sessionId: this.sessionId });
       this._closePermissions(true);
@@ -472,7 +575,7 @@
     // ---------- requests from omp ----------
     _onRequest(msg) {
       if (msg.method === 'session/request_permission') return this._permission(msg);
-      this.respondError(msg.id, -32601, `MAGI_SYS does not implement ${msg.method}`);
+      if (!this.replaying) this.respondError(msg.id, -32601, `MAGI_SYS does not implement ${msg.method}`);
     }
 
     _permission(msg) {
@@ -482,6 +585,7 @@
       const card = document.createElement('div');
       card.className = 'perm';
       card.dataset.rpc = msg.id;
+      card._options = p.options || [];
       const title = document.createElement('div');
       title.className = 'perm-title';
       title.textContent = `omp wants to: ${tc.title || 'run a tool'}`;
@@ -494,9 +598,6 @@
         if (o.kind === 'allow_once') b.classList.add('primary');
         b.addEventListener('click', () => {
           this.respond(msg.id, { outcome: { outcome: 'selected', optionId: o.optionId } });
-          card.classList.add('done');
-          title.textContent += `  →  ${o.name}`;
-          opts.remove();
           this.input.focus();
         });
         opts.appendChild(b);
@@ -505,8 +606,20 @@
       this._append(card);
       this.log.scrollTop = this.log.scrollHeight;
       this._setStatus('waiting for you', 'busy');
+      if (this.replaying) return;
       const first = opts.querySelector('button.primary') || opts.querySelector('button');
       if (first) first.focus();
+    }
+
+    _permissionAnswered(id, result) {
+      const card = [...this.log.querySelectorAll('.perm')].find((c) => +c.dataset.rpc === +id);
+      if (!card || card.classList.contains('done')) return;
+      const o = result && result.outcome;
+      const chosen = o && o.outcome === 'selected' ? (card._options.find((x) => x.optionId === o.optionId) || {}).name || o.optionId : 'cancelled';
+      card.classList.add('done');
+      card.querySelector('.perm-title').textContent += `  →  ${chosen}`;
+      card.querySelector('.perm-opts')?.remove();
+      if (this.busy) this._setStatus('working…', 'busy');
     }
 
     _closePermissions(cancelled) {
@@ -523,7 +636,7 @@
 
     dispose() {
       this.disposed = true;
-      window.magi.acp.kill(this.id);
+      window.magi.session.kill(this.id);
       clients.delete(this.id);
       this.el.remove();
     }

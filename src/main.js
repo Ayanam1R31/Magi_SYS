@@ -1,11 +1,17 @@
 // MAGI_SYS — main process
-// Owns the window, the PTYs (terminal blocks) and the omp ACP processes (agent blocks).
+// Owns the window. Terminals and omp sessions live in the daemon (src/daemon.js), which keeps
+// running after the window closes; this process connects to it and relays to the UI.
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { spawn } = require('child_process');
-const pty = require('@lydell/node-pty');
+const { DaemonClient } = require('./daemon-client');
+
+// MAGI_PROFILE=name gives a fully separate profile (settings, daemon, sessions). Used for testing.
+if (process.env.MAGI_PROFILE) {
+  const p = process.env.MAGI_PROFILE.replace(/[^a-z0-9_-]/gi, '');
+  app.setPath('userData', path.join(app.getPath('appData'), `magi-sys-${p}`));
+}
 
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
 const DEFAULTS = {
@@ -27,8 +33,7 @@ function saveSettings(s) {
 
 let settings;
 let win;
-const ptys = new Map();   // id -> pty
-const agents = new Map(); // id -> child process
+let daemon;
 
 function send(channel, ...args) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
@@ -63,7 +68,7 @@ function createWindow() {
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       await wait(800);
       if (process.env.MAGI_SNAP_JS) {
-        try { const r = await win.webContents.executeJavaScript(process.env.MAGI_SNAP_JS); if (r !== undefined) console.log("[snap]", r); } catch (e) { console.error(e); }
+        try { const r = await win.webContents.executeJavaScript(process.env.MAGI_SNAP_JS); if (r !== undefined) console.log('[snap]', r); } catch (e) { console.error(e); }
       }
       await wait(+process.env.MAGI_SNAP_DELAY || 1500);
       const img = await win.webContents.capturePage();
@@ -99,101 +104,75 @@ ipcMain.handle('sys:info', () => ({
   versions: { electron: process.versions.electron, node: process.versions.node },
 }));
 
-// Resolve a bare command name (e.g. "omp") to a full path using PATH and PATHEXT,
-// since the Windows PTY backend will not search for it.
-function resolveExe(file) {
-  if (!file || path.isAbsolute(file) || file.includes('/') || file.includes('\\')) return file;
-  const exts = process.platform === 'win32'
-    ? ['', ...(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').map((e) => e.toLowerCase())]
-    : [''];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const full = path.join(dir, file + (path.extname(file) ? '' : ext));
-      try { if (fs.statSync(full).isFile()) return full; } catch {}
+// ---------- daemon ----------
+// Wrap a daemon request so failures come back to the UI as {ok:false, error} instead of throwing.
+const call = (op, args) => daemon.request(op, args).then(
+  (result) => ({ ok: true, result }),
+  (err) => ({ ok: false, error: String(err && err.message || err) }),
+);
+
+ipcMain.handle('daemon:state', async () => {
+  const r = await call('state');
+  return r.ok ? { ...r.result, ok: true } : r;
+});
+ipcMain.on('daemon:layout', (_e, layout) => { daemon.request('layout.set', { layout }).catch(() => {}); });
+ipcMain.handle('daemon:stop', () => call('daemon.stop'));
+
+ipcMain.handle('session:attach', async (_e, id) => {
+  const r = await call('session.attach', { id });
+  return r.ok ? r.result : null;
+});
+ipcMain.on('session:kill', (_e, id) => { daemon.request('session.kill', { id }).catch(() => {}); });
+
+ipcMain.handle('pty:create', async (_e, { id, file, args, cwd, cols, rows, meta }) => {
+  const r = await call('pty.create', { id, file, args, cwd: cwd || settings.cwd, cols, rows, meta });
+  return r.ok ? { ok: true, pid: r.result.pid } : r;
+});
+ipcMain.on('pty:write', (_e, id, data) => daemon.cast('pty.write', { id, data }));
+ipcMain.on('pty:resize', (_e, id, cols, rows) => daemon.cast('pty.resize', { id, cols, rows }));
+
+ipcMain.handle('acp:start', async (_e, { id, cwd, args, meta }) => {
+  const r = await call('acp.start', { id, file: settings.ompPath || 'omp', cwd: cwd || settings.cwd, args, meta });
+  return r.ok ? { ok: true } : r;
+});
+ipcMain.on('acp:send', (_e, id, line) => daemon.cast('acp.send', { id, line }));
+
+function wireDaemon() {
+  daemon.on('event', (m) => {
+    switch (m.ev) {
+      case 'pty:data': return send('pty:data', m.id, m.data, m.seq);
+      case 'pty:exit': return send('pty:exit', m.id, m.code, m.seq);
+      case 'acp:msg': return send('acp:msg', m.id, m.line, m.seq);
+      case 'acp:stderr': return send('acp:stderr', m.id, m.text, m.seq);
+      case 'acp:exit': return send('acp:exit', m.id, m.code, m.seq);
+      default: return undefined;
     }
-  }
-  // omp's default Windows install location, in case PATH was not inherited.
-  const fallback = path.join(os.homedir(), 'AppData', 'Local', 'omp', `${file}.exe`);
-  return fs.existsSync(fallback) ? fallback : file;
+  });
+  daemon.on('lost', () => send('daemon:lost'));
+  daemon.on('mismatch', (v) => send('daemon:mismatch', v));
 }
 
-// ---------- terminal blocks ----------
-ipcMain.handle('pty:create', (_e, { id, file, args, cwd, cols, rows }) => {
-  if (process.env.MAGI_DEBUG) console.log('[pty:create]', JSON.stringify({ id, file, resolved: resolveExe(file), args, cwd, cols, rows }));
-  try {
-    const p = pty.spawn(resolveExe(file), args || [], {
-      name: 'xterm-256color',
-      cols: cols || 100,
-      rows: rows || 30,
-      cwd: cwd && fs.existsSync(cwd) ? cwd : settings.cwd,
-      env: { ...process.env, TERM_PROGRAM: 'MAGI_SYS', COLORTERM: 'truecolor' },
-    });
-    ptys.set(id, p);
-    p.onData((d) => send('pty:data', id, d));
-    p.onExit(({ exitCode }) => { ptys.delete(id); send('pty:exit', id, exitCode); });
-    return { ok: true, pid: p.pid };
-  } catch (err) {
-    return { ok: false, error: String(err && err.message || err) };
-  }
-});
-ipcMain.on('pty:write', (_e, id, data) => { const p = ptys.get(id); if (p) p.write(data); });
-ipcMain.on('pty:resize', (_e, id, cols, rows) => {
-  const p = ptys.get(id);
-  if (p && cols > 0 && rows > 0) { try { p.resize(cols, rows); } catch {} }
-});
-ipcMain.on('pty:kill', (_e, id) => {
-  const p = ptys.get(id);
-  if (p) { try { p.kill(); } catch {} ptys.delete(id); }
-});
-
-// ---------- agent blocks (omp over ACP, newline-delimited JSON-RPC on stdio) ----------
-ipcMain.handle('acp:start', (_e, { id, cwd, args }) => {
-  try {
-    const child = spawn(resolveExe(settings.ompPath || 'omp'), ['acp', ...(args || [])], {
-      cwd: cwd && fs.existsSync(cwd) ? cwd : settings.cwd,
-      env: { ...process.env },
-      windowsHide: true,
-    });
-    agents.set(id, child);
-    let buf = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      buf += chunk;
-      let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 1);
-        if (line) send('acp:msg', id, line);
-      }
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (d) => send('acp:stderr', id, d));
-    child.on('error', (err) => send('acp:exit', id, String(err.message || err)));
-    child.on('exit', (code) => { agents.delete(id); send('acp:exit', id, code); });
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: String(err && err.message || err) };
-  }
-});
-ipcMain.on('acp:send', (_e, id, line) => {
-  const c = agents.get(id);
-  if (c && c.stdin.writable) c.stdin.write(line + '\n');
-});
-ipcMain.on('acp:kill', (_e, id) => {
-  const c = agents.get(id);
-  if (c) { try { c.kill(); } catch {} agents.delete(id); }
-});
-
 // ---------- lifecycle ----------
-app.whenReady().then(() => {
-  settings = loadSettings();
-  createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-});
+if (!app.requestSingleInstanceLock()) {
+  // One window per profile: a second launch just brings the first forward.
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  });
 
-app.on('window-all-closed', () => {
-  for (const p of ptys.values()) { try { p.kill(); } catch {} }
-  for (const c of agents.values()) { try { c.kill(); } catch {} }
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.whenReady().then(() => {
+    settings = loadSettings();
+    daemon = new DaemonClient(app.getPath('userData'));
+    wireDaemon();
+    daemon.ensure().catch(() => {}); // start it early; the UI asks again when it needs it
+    createWindow();
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  });
+
+  // Closing the window leaves the daemon, and every session in it, running.
+  app.on('window-all-closed', () => {
+    if (daemon) daemon.close();
+    if (process.platform !== 'darwin') app.quit();
+  });
+}
