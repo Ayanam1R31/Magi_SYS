@@ -24,6 +24,12 @@
   window.magi.acp.onMessage((id, line, seq) => { const c = clients.get(id); if (c) c._event('msg', line, seq); });
   window.magi.acp.onStderr((id, text, seq) => { const c = clients.get(id); if (c) c._event('stderr', text, seq); });
   window.magi.acp.onExit((id, code, seq) => { const c = clients.get(id); if (c) c._event('exit', code, seq); });
+  // Push-to-talk: one recording at a time, owned by the pane that started it.
+  let dictOwner = null;
+  let dictWarmed = false;
+  const HOLD_MS = 300; // a Space held longer than this records instead of typing a space
+  window.magi.dictation.onEvent((m) => { if (dictOwner) dictOwner._dictEvent(m); });
+  window.addEventListener('blur', () => { if (dictOwner && dictOwner.dict && dictOwner.dict.mode === 'hold') dictOwner.stopDictation(); });
   window.magi.shell.onData((runId, data) => { const c = shellRuns.get(runId); if (c) c._bangData(runId, data); });
   window.magi.shell.onExit((runId, code) => { const c = shellRuns.get(runId); if (c) c._bangExit(runId, code); });
 
@@ -60,6 +66,7 @@
     ['Ctrl+P / Alt+M', 'next model / model list'], ['Shift+Tab / Ctrl+T', 'next thinking level / thinking on-off'],
     ['Ctrl+O', 'expand or collapse tool output'], ['Alt+/', 'find in transcript'], ['Alt+PgUp / Alt+PgDn', 'jump between your messages'],
     ['Ctrl+Home / Ctrl+End', 'top / bottom'], ['Ctrl+U / Ctrl+K / Ctrl+Y', 'delete to line start / end, paste it back'],
+    ['hold Space', 'talk: omp transcribes your voice into the message box (Esc cancels)'],
     ['Alt+Shift+C', 'copy the message box'], ['/', 'commands'], ['@', 'attach a file from the folder'], ['!cmd / !!cmd', 'run a shell command, with / without sharing the output'],
   ];
   const STATUS_TEXT = { pending: 'queued', in_progress: 'running', completed: 'done', failed: 'failed' };
@@ -109,6 +116,7 @@
       this._build(host);
       clients.set(this.id, this);
       if (opts.sessionId) this.attach(); else this.start();
+      if (!dictWarmed) { dictWarmed = true; window.magi.dictation.warm(); }
     }
 
     // =====================================================================================
@@ -147,6 +155,8 @@
             <textarea rows="1" placeholder="Ask omp anything   ·   / commands   ·   @ files   ·   ! shell" spellcheck="false"></textarea>
             <div class="composer-row">
               <button type="button" class="a-btn a-attach" title="Attach files or images (or paste / drop them)">+ attach</button>
+              <button type="button" class="a-btn a-mic" title="Talk: hold Space in the message box, or click to start and stop">mic</button>
+              <span class="dict-status"></span>
               <span class="c-hint"></span>
               <span class="spacer"></span>
               <button type="submit" class="send-btn" disabled>send</button>
@@ -186,6 +196,10 @@
       this.$('.a-sessions').addEventListener('click', () => this.openSessions());
       this.$('.a-tools').addEventListener('click', () => this.setToolView(TOOL_VIEWS[(TOOL_VIEWS.indexOf(this.toolView) + 1) % TOOL_VIEWS.length]));
       this.$('.a-attach').addEventListener('click', () => this.pickFiles());
+      const mic = this.$('.a-mic');
+      mic.addEventListener('mousedown', (e) => e.preventDefault()); // keep the caret in the message box
+      mic.addEventListener('click', () => { if (this.dict) this.stopDictation(); else this.startDictation('toggle'); });
+      this.input.addEventListener('keyup', (e) => this._spaceUp(e));
       this.$('.sp-close').addEventListener('click', () => this.closeSessions());
       this.el.querySelectorAll('.sp-scope').forEach((b) => b.addEventListener('click', () => this.openSessions(b.dataset.scope)));
       this.$('.sp-filter').addEventListener('input', () => this._drawSessions());
@@ -252,7 +266,7 @@
       if (!h) return;
       h.textContent = this.busy
         ? 'Enter steer · Ctrl+Enter queue · Esc stop'
-        : 'Enter send · Shift+Enter newline · Ctrl+R history · F5 retry';
+        : 'Enter send · hold Space to talk · Ctrl+R history · F5 retry';
     }
 
     // =====================================================================================
@@ -1013,6 +1027,7 @@
       const menu = this.menu;
 
       if (!this.$('.sessions-panel').classList.contains('hidden') && k === 'Escape') { e.preventDefault(); this.closeSessions(); return; }
+      if (inInput && this._spaceDown(e)) return;
 
       if (menu && inInput) {
         if (k === 'ArrowDown' || k === 'ArrowUp') {
@@ -1083,6 +1098,134 @@
         navigator.clipboard.writeText(v.slice(s, end < 0 ? v.length : end));
       });
       return undefined;
+    }
+
+    // =====================================================================================
+    // Push-to-talk (omp's speech-to-text, like holding Space in its terminal)
+    // =====================================================================================
+    // Returns true when the key was handled here.
+    _spaceDown(e) {
+      const k = e.key;
+      if (this.dict) {
+        e.preventDefault();
+        if (k === 'Escape') this.stopDictation(true);
+        else if (k === 'Enter' && this.dict.mode === 'toggle') this.stopDictation();
+        return true; // other keys wait until the recording is finished
+      }
+      const plainSpace = k === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.isComposing;
+      if (plainSpace) {
+        e.preventDefault();
+        if (!e.repeat && !this.spaceTimer) {
+          this.spaceTimer = setTimeout(() => { this.spaceTimer = null; this.startDictation('hold'); }, HOLD_MS);
+        }
+        return true;
+      }
+      // Another key while Space is down and undecided (fast typing): it was an ordinary space.
+      if (this.spaceTimer) this._typeSpace();
+      return false;
+    }
+
+    _spaceUp(e) {
+      if (e.key !== ' ') return;
+      if (this.spaceTimer) this._typeSpace();
+      else if (this.dict && this.dict.mode === 'hold') this.stopDictation();
+    }
+
+    _typeSpace() {
+      clearTimeout(this.spaceTimer);
+      this.spaceTimer = null;
+      const { selectionStart: a, selectionEnd: b } = this.input;
+      this.input.setRangeText(' ', a, b, 'end');
+      this.input.dispatchEvent(new Event('input'));
+    }
+
+    async startDictation(mode) {
+      if (this.dict || dictOwner) return;
+      const v = this.input.value;
+      const captureId = `${this.id}-mic-${Date.now().toString(36)}`;
+      this.dict = {
+        mode, captureId, state: 'starting', text: '',
+        pre: v.slice(0, this.input.selectionStart), post: v.slice(this.input.selectionEnd),
+      };
+      dictOwner = this;
+      this.input.readOnly = true;
+      this._closeMenu();
+      this._drawDict();
+      const r = await window.magi.dictation.start(captureId);
+      const d = this.dict;
+      if (!d || d.captureId !== captureId || r.ok) return;
+      // Released before the microphone opened: the stop already handled it.
+      if (d.stopping && /cancel/i.test(r.error || '')) return;
+      this._endDict();
+      this._sys(`speech-to-text: ${r.error}`, 'err');
+    }
+
+    async stopDictation(discard) {
+      const d = this.dict;
+      if (!d || d.stopping) return;
+      d.stopping = true;
+      d.discard = !!discard;
+      d.state = discard ? 'cancelled' : 'transcribing';
+      this._drawDict();
+      const r = await window.magi.dictation.stop();
+      if (this.dict !== d) return;
+      if (d.discard) this._placeDict('');
+      else if (r.ok) this._placeDict(r.text ?? d.text);
+      else { this._placeDict(d.text); this._sys(`speech-to-text: ${r.error}`, 'err'); }
+      this._endDict();
+    }
+
+    _dictEvent(m) {
+      const d = this.dict;
+      if (!d) return;
+      if (m.captureId && m.captureId !== d.captureId) return;
+      if (m.type === 'dictation_state') { d.state = m.state; this._drawDict(); return; }
+      if (m.type === 'dictation_transcript') { d.text = m.text || ''; if (!d.discard) this._placeDict(d.text); return; }
+      if (m.type === 'dictation_end') {
+        d.text = m.text || d.text;
+        if (d.stopping) return; // stopDictation() finishes up
+        // omp ended the recording by itself (or its helper went away).
+        this._placeDict(d.text);
+        this._endDict();
+        if (m.error) this._sys(`speech-to-text: ${m.error}`, 'err');
+      }
+    }
+
+    // Show the transcript where the caret was, with spaces around it as needed.
+    _placeDict(text) {
+      const d = this.dict;
+      const t = (text || '').trim();
+      const left = t && d.pre && !/\s$/.test(d.pre) ? ' ' : '';
+      const right = t && d.post && !/^\s/.test(d.post) ? ' ' : '';
+      this.input.value = d.pre + left + t + right + d.post;
+      const caret = (d.pre + left + t).length;
+      this.input.setSelectionRange(caret, caret);
+      this._autogrow();
+      this._syncSend();
+    }
+
+    _endDict() {
+      this.dict = null;
+      if (dictOwner === this) dictOwner = null;
+      this.input.readOnly = false;
+      this._drawDict();
+      this.input.focus();
+    }
+
+    _drawDict() {
+      const d = this.dict;
+      const form = this.$('.agent-composer');
+      form.classList.toggle('dictating', !!d);
+      this.$('.a-mic').classList.toggle('on', !!d);
+      const label = !d ? ''
+        : d.state === 'starting' ? 'starting the microphone…'
+        : d.state === 'transcribing' ? 'transcribing…'
+        : d.state === 'cancelled' ? 'cancelled'
+        : d.mode === 'hold' ? 'listening · release Space to finish · Esc cancels'
+        : 'listening · click mic or press Enter to finish · Esc cancels';
+      const st = this.$('.dict-status');
+      st.textContent = label;
+      st.className = `dict-status ${d ? d.state : ''}`;
     }
 
     _insert(text) {
@@ -1661,6 +1804,7 @@
     dispose() {
       this.disposed = true;
       for (const id of this.bangs.keys()) window.magi.shell.kill(id);
+      if (this.dict) { this.dict.discard = true; window.magi.dictation.stop(); this.dict = null; dictOwner = null; }
       window.magi.session.kill(this.id);
       clients.delete(this.id);
       this.el.remove();

@@ -162,6 +162,77 @@ ipcMain.handle('shell:run', (_e, { runId, command, cwd }) => {
 });
 ipcMain.on('shell:kill', (_e, runId) => { const c = shells.get(runId); if (c) { try { c.kill(); } catch {} } });
 
+// ---------- push-to-talk: omp's own speech-to-text, through `omp --mode rpc` ----------
+// omp records from the microphone and transcribes locally with the model set in its config
+// (modelRoles.dictation), exactly as in its terminal UI. One helper process serves every pane;
+// it is started ahead of use, because the first start loads the speech model.
+const dictation = {
+  child: null,
+  ready: null,
+  pending: new Map(),
+  seq: 0,
+  lastError: '',
+  start() {
+    if (this.child) return this.ready;
+    let child;
+    try {
+      child = spawn(resolveExe(settings.ompPath || 'omp'),
+        ['--mode', 'rpc', '--no-session', '--no-tools', '--no-lsp', '--no-extensions'],
+        { cwd: os.tmpdir(), windowsHide: true, env: { ...process.env, NO_COLOR: '1' } });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    this.child = child;
+    let buf = '';
+    let resolveReady;
+    let rejectReady;
+    this.ready = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
+    this.ready.catch(() => {});
+    child.stdout.on('data', (d) => {
+      buf += d.toString('utf8');
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        let m;
+        try { m = JSON.parse(line); } catch { continue; }
+        if (m.type === 'ready') resolveReady();
+        else if (m.type === 'response' && m.id && this.pending.has(m.id)) {
+          const p = this.pending.get(m.id);
+          this.pending.delete(m.id);
+          p(m.success ? { ok: true, ...(m.data || {}) } : { ok: false, error: m.error || 'failed' });
+        } else if (m.type && m.type.startsWith('dictation_')) send('dictation:event', m);
+      }
+    });
+    child.stderr.on('data', (d) => { this.lastError = String(d).trim().slice(-400); });
+    const gone = (why) => {
+      if (this.child !== child) return;
+      this.child = null;
+      rejectReady(new Error(why));
+      for (const p of this.pending.values()) p({ ok: false, error: why });
+      this.pending.clear();
+      send('dictation:event', { type: 'dictation_end', text: '', error: why });
+    };
+    child.on('error', (err) => gone(String(err.message || err)));
+    child.on('close', (code) => gone(`speech helper exited (${code})${this.lastError ? ': ' + this.lastError : ''}`));
+    setTimeout(() => rejectReady(new Error('omp did not start its speech helper in time')), 30000);
+    return this.ready;
+  },
+  async command(cmd) {
+    await this.start();
+    const id = `d${++this.seq}`;
+    return new Promise((resolve) => {
+      this.pending.set(id, resolve);
+      this.child.stdin.write(JSON.stringify({ id, ...cmd }) + '\n');
+    });
+  },
+  stopProcess() { if (this.child) { try { this.child.kill(); } catch {} this.child = null; } },
+};
+const fail = (err) => ({ ok: false, error: String(err && err.message || err) });
+ipcMain.handle('dictation:warm', () => dictation.start().then(() => ({ ok: true }), fail));
+ipcMain.handle('dictation:start', (_e, captureId) => dictation.command({ type: 'dictation_start', captureId }).catch(fail));
+ipcMain.handle('dictation:stop', () => dictation.command({ type: 'dictation_stop' }).catch(fail));
+app.on('will-quit', () => dictation.stopProcess());
+
 // ---------- files, for @mentions and attachments ----------
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.hg', '.svn', 'dist', 'build', 'out', '.next', '.venv', 'venv', '__pycache__', 'target', '.cache']);
 const fileIndex = new Map(); // cwd -> { at, files }

@@ -32,6 +32,12 @@ contextBridge.exposeInMainWorld('magi', {
     onData: (fn) => on('pty:data', fn),
     onExit: (fn) => on('pty:exit', fn),
   },
+  dictation: {
+    warm: () => ipcRenderer.invoke('dictation:warm'),
+    start: (captureId) => ipcRenderer.invoke('dictation:start', captureId),
+    stop: () => ipcRenderer.invoke('dictation:stop'),
+    onEvent: (fn) => on('dictation:event', fn),
+  },
   shell: {
     run: (opts) => ipcRenderer.invoke('shell:run', opts),
     kill: (runId) => ipcRenderer.send('shell:kill', runId),

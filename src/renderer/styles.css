@@ -472,3 +472,19 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 3p
 .msg.system.hotkeys { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; }
 .msg.system.hotkeys > div { display: contents; }
 .msg.system.hotkeys kbd { font: 11px var(--mono); color: var(--white); }
+
+/* ---------- push-to-talk ---------- */
+.composer-row .a-mic { font: 10px var(--mono); padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; color: var(--dim); }
+.composer-row .a-mic:hover { color: var(--white); border-color: var(--line-2); }
+.composer-row .a-mic.on { color: #000; background: var(--white); border-color: var(--white); }
+.dict-status { font: 10.5px var(--mono); color: var(--white); display: none; align-items: center; gap: 6px; }
+.agent-composer.dictating .dict-status { display: inline-flex; }
+.agent-composer.dictating .c-hint { display: none; }
+.dict-status.recording::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--white);
+  animation: magi-rec 1s steps(2, jump-none) infinite;
+}
+@keyframes magi-rec { 0% { opacity: 1; } 100% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .dict-status.recording::before { animation: none; } }
+.agent-composer.dictating .composer-box { border-color: #8a8a8a; box-shadow: 0 0 0 1px rgba(255,255,255,.08); }
+.agent-composer.dictating textarea { caret-color: transparent; }

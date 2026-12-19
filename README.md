@@ -32,6 +32,7 @@ Everything you can do in omp's terminal UI, you can do in an Agent pane:
 | `/resume` | `/resume` (or **sessions**) lists omp's saved conversations for this folder, or all folders; click one, or type to filter and press `Enter`. `/resume <words or id>` jumps straight to a match |
 | `/new`, `/fork`, `/copy`, `/hotkeys` | New session, fork this one, copy omp's last answer, list the keys |
 | Branch a conversation | **fork** copies the conversation into a new session |
+| Hold Space to talk | Hold `Space` in the message box (or click **mic**): omp's own speech-to-text listens, your words appear as you speak, and releasing `Space` finishes. A quick tap still types a space; `Esc` cancels |
 | Images and files | Paste an image, drop files on the pane, **+ attach**, or type `@` to pick a file from the folder |
 | `!cmd` / `!!cmd` | Runs the command with omp's shell. `!` adds the output to your next message; `!!` only shows it |
 | Questions from omp (its ask tool, plan approval) | A form card with choices and text fields |
@@ -89,6 +90,7 @@ something else. Hover over the picker to see omp's own description of each mode.
 | In the Agent: `Ctrl+O`, `Alt+/`, `Alt+PgUp` / `Alt+PgDn` | Expand tools, find in transcript, jump between your messages |
 | In the Agent: `Ctrl+U` / `Ctrl+K` / `Ctrl+Y`, `Ctrl+J` | Delete to line start / line end, paste it back, newline |
 | In the Agent: `Alt+Shift+C`, `Ctrl+Home` / `Ctrl+End` | Copy the message box, top / bottom of the transcript |
+| In the Agent: hold `Space` | Talk; release to finish, `Esc` to cancel |
 
 Drag the gaps between panes to resize them. Click **folder** in the sidebar to choose the working
 folder that new panes open in. To turn the pixel animation down or off, run **Motion** from the
@@ -121,6 +123,10 @@ Settings are kept in `%APPDATA%\magi-sys\settings.json` (`cwd`, `ompPath`, `shel
   `session/update` streaming, permission requests, and `elicitation/create` forms. It also uses
   omp's own extensions: `_session/steering` for steering, `_omp/usage` for plan limits, and
   `_omp/sessions/listAll` for the all-folders session list. `!` commands run on `omp bash`.
+- **Voice input**: a helper `omp --mode rpc` process (`dictation_start` / `dictation_stop`, with
+  live `dictation_transcript` events). omp records and transcribes on your machine with the
+  speech model in its config, the same as in its terminal. It needs `stt.enabled: true` in omp's
+  settings (omp's terminal asks the first time you hold Space; or run `/settings` there).
 - **Pixel field** (`src/renderer/pixelfield.js`): a low-resolution canvas scaled up with
   `image-rendering: pixelated`. Each pixel re-rolls its dither threshold on its own staggered clock,
   which makes the shimmer. It renders a planet limb, a fading strip and a band, in an
