@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:;" />
+  <title>MAGI_SYS</title>
+  <link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header id="titlebar">
+    <canvas class="pixels" id="titlebar-pixels"></canvas>
+    <div class="wordmark" title="MAGI_SYS">
+      <span class="glyph" aria-hidden="true">▚</span><span>MAGI_SYS</span>
+    </div>
+    <nav id="tabs" role="tablist" aria-label="Workspaces"></nav>
+    <button id="new-tab" class="icon-btn" title="New tab (Ctrl+Shift+N)" aria-label="New tab">+</button>
+    <div class="drag-fill"></div>
+  </header>
+
+  <div id="shell">
+    <aside id="sidebar" aria-label="Sidebar">
+      <section>
+        <h2>Blocks</h2>
+        <button class="block-btn" data-block="agent">
+          <span class="b-glyph">π</span><span class="b-name">Agent</span><span class="b-key">Ctrl+Shift+A</span>
+        </button>
+        <button class="block-btn" data-block="omp">
+          <span class="b-glyph">▣</span><span class="b-name">omp terminal</span><span class="b-key">Ctrl+Shift+O</span>
+        </button>
+        <button class="block-btn" data-block="shell">
+          <span class="b-glyph">&gt;_</span><span class="b-name">PowerShell</span><span class="b-key">Ctrl+Shift+T</span>
+        </button>
+      </section>
+
+      <section>
+        <h2>Workspace</h2>
+        <button id="cwd-btn" class="cwd-btn" title="Change working folder">
+          <span class="cwd-label">folder</span>
+          <span id="cwd-path" class="cwd-path">~</span>
+        </button>
+      </section>
+
+      <section class="grow">
+        <h2>Panes <span id="pane-count" class="count">0</span></h2>
+        <ul id="pane-list"></ul>
+      </section>
+
+      <section class="host-card">
+        <canvas class="pixels" id="sidebar-pixels"></canvas>
+        <div class="host-inner">
+          <div class="host-row"><span class="dot live"></span><span id="host-name">this pc</span></div>
+          <div class="host-sub" id="host-sub">local</div>
+        </div>
+      </section>
+    </aside>
+
+    <main id="stage"></main>
+  </div>
+
+  <footer id="statusbar">
+    <span id="status-left">ready</span>
+    <span class="spacer"></span>
+    <span class="kbd-hint"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd> commands</span>
+    <span id="clock"></span>
+  </footer>
+
+  <div id="palette" class="hidden" role="dialog" aria-label="Command palette">
+    <div class="palette-box">
+      <input id="palette-input" placeholder="Type a command…" autocomplete="off" spellcheck="false" />
+      <ul id="palette-list" role="listbox"></ul>
+    </div>
+  </div>
+
+  <template id="launcher-tpl">
+    <div class="launcher">
+      <canvas class="pixels launcher-pixels"></canvas>
+      <div class="launcher-inner">
+        <div class="eyebrow">01 &nbsp;/&nbsp; neoterminal</div>
+        <h1>MAGI_SYS</h1>
+        <p class="tagline">A calmer place to run omp.</p>
+        <div class="launch-grid">
+          <button class="launch" data-block="agent">
+            <span class="l-glyph">π</span>
+            <span class="l-name">Agent</span>
+            <span class="l-desc">omp, drawn natively</span>
+            <span class="l-key">Ctrl+Shift+A</span>
+          </button>
+          <button class="launch" data-block="omp">
+            <span class="l-glyph">▣</span>
+            <span class="l-name">omp terminal</span>
+            <span class="l-desc">the full TUI, in a pane</span>
+            <span class="l-key">Ctrl+Shift+O</span>
+          </button>
+          <button class="launch" data-block="shell">
+            <span class="l-glyph">&gt;_</span>
+            <span class="l-name">Shell</span>
+            <span class="l-desc">PowerShell</span>
+            <span class="l-key">Ctrl+Shift+T</span>
+          </button>
+        </div>
+        <div class="launcher-foot" data-cwd></div>
+      </div>
+    </div>
+  </template>
+
+  <script src="../../node_modules/@xterm/xterm/lib/xterm.js"></script>
+  <script src="../../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+  <script src="../../node_modules/@xterm/addon-web-links/lib/addon-web-links.js"></script>
+  <script src="pixelfield.js"></script>
+  <script src="markdown.js"></script>
+  <script src="terminal.js"></script>
+  <script src="agent.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
