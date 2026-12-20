@@ -60,7 +60,7 @@
     { name: 'hotkeys', description: 'Show keyboard shortcuts' },
   ];
   const HOTKEYS = [
-    ['Enter', 'send; while omp works, steer the running turn'], ['Ctrl+Enter', 'queue a follow-up (approves a pending permission when the box is empty)'],
+    ['Enter', 'send; while omp works, add your message to the turn it is running'], ['Ctrl+Enter', 'queue a follow-up (approves a pending permission when the box is empty)'],
     ['Alt+Up', 'take the last queued message back'], ['Esc', 'stop the turn'], ['Shift+Enter / Ctrl+J', 'newline'],
     ['Up / Down', 'message history'], ['Ctrl+R', 'search history'], ['F5 / Alt+R', 'retry the last message'],
     ['Ctrl+P / Alt+M', 'next model / model list'], ['Shift+Tab / Ctrl+T', 'next thinking level / thinking on-off'],
@@ -253,7 +253,7 @@
       const text = this.input.value.trim();
       const has = !!text || this.attachments.length > 0;
       let label = 'send';
-      if (this.busy) label = has ? (text.startsWith('!') ? 'run' : 'steer') : 'stop';
+      if (this.busy) label = has ? (text.startsWith('!') ? 'run' : 'add') : 'stop';
       else if (text.startsWith('!')) label = 'run';
       this.sendBtn.textContent = label;
       this.sendBtn.classList.toggle('stop', label === 'stop');
@@ -265,7 +265,7 @@
       const h = this.$('.c-hint');
       if (!h) return;
       h.textContent = this.busy
-        ? 'Enter steer · Ctrl+Enter queue · Esc stop'
+        ? 'omp is working · Enter adds to this turn · Ctrl+Enter waits until it is done · Esc stop'
         : 'Enter send · hold Space to talk · Ctrl+R history · F5 retry';
     }
 
@@ -301,7 +301,12 @@
         const p = msg.params || {};
         switch (msg.method) {
           case 'session/prompt': return this._promptSent(p, null);
-          case '_session/steering': return this._promptSent(p, 'steered');
+          case '_session/steering': {
+            // Remember the bubble: if omp has no running turn to add it to, it is removed again.
+            const el = this._promptSent(p, 'steered');
+            (this.steerEls || (this.steerEls = new Map())).set(msg.id, el);
+            return el;
+          }
           case 'session/new': return this._setStatus('opening session…', 'busy');
           case 'session/load': return this._loadStarted(p);
           case 'session/fork': return this._setStatus('forking…', 'busy');
@@ -319,7 +324,7 @@
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
-        this._result(p.method, p.params || {}, msg.result, msg.error);
+        this._result(p.method, p.params || {}, msg.result, msg.error, msg.id);
         if (msg.error) { if (p.reject) p.reject(Object.assign(new Error(msg.error.message || 'error'), { data: msg.error })); }
         else if (p.resolve) p.resolve(msg.result);
         return;
@@ -331,7 +336,7 @@
       if (msg.method && msg.method.startsWith('_omp/')) return this._ompNotice(msg.method, msg.params || {});
     }
 
-    _result(method, params, result, error) {
+    _result(method, params, result, error, id) {
       const errText = error && (error.message || JSON.stringify(error));
       switch (method) {
         case 'initialize':
@@ -353,14 +358,19 @@
           return this._syncSend();
         case 'session/prompt':
           return this._turnEnded(result, errText);
-        case '_session/steering':
+        case '_session/steering': {
+          const el = this.steerEls && this.steerEls.get(id);
+          if (this.steerEls) this.steerEls.delete(id);
           if (error || (result && result.outcome === 'failed')) {
-            this._sys(`could not steer: ${errText || result.reason}`, 'err');
-          } else if (result && result.outcome === 'promptRequired' && !this.replaying) {
-            // The turn had already finished: send it as a normal message instead.
-            this.request('session/prompt', { sessionId: this.sessionId, prompt: params.prompt }).catch(() => {});
+            this._sys(`could not add that to omp's turn: ${errText || result.reason}`, 'err');
+          } else if (result && result.outcome === 'promptRequired') {
+            // omp had no turn running to add it to: it goes as a normal message instead, which
+            // draws its own bubble, so this one goes. (When replaying, the record has that message.)
+            if (el) el.remove();
+            if (!this.replaying) this.request('session/prompt', { sessionId: this.sessionId, prompt: params.prompt }).catch(() => {});
           }
           return;
+        }
         case '_omp/usage':
           if (!error && result) { this.limits = result.reports || []; this._drawStatus(); }
           return;
@@ -755,13 +765,14 @@
       const prompt = (params && params.prompt) || [];
       if (!tag) this.lastPrompt = prompt;
       rememberLabel(params && params.sessionId, prompt.filter((c) => c.type === 'text').map((c) => c.text).join(' '));
-      this._userMsg(prompt, tag);
+      const el = this._userMsg(prompt, tag);
       this.current = null;
       if (!tag) {
         this.busy = true;
         this._syncSend();
         this._setStatus('working…', 'busy');
       }
+      return el;
     }
 
     _turnEnded(result, errText) {
@@ -1432,7 +1443,13 @@
       const d = document.createElement('div');
       d.className = `msg user${tag ? ' ' + tag : ''}`;
       const text = prompt.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
-      if (tag) { const t = document.createElement('span'); t.className = 'u-tag'; t.textContent = tag; d.appendChild(t); }
+      if (tag) {
+        const t = document.createElement('span');
+        t.className = 'u-tag';
+        t.textContent = tag === 'steered' ? 'added mid-turn' : tag;
+        if (tag === 'steered') t.title = 'Sent while omp was working: it reads this at its next step instead of starting a new turn';
+        d.appendChild(t);
+      }
       const body = document.createElement('div');
       body.className = 'u-text';
       body.textContent = text;

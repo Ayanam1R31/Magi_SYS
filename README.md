@@ -25,7 +25,7 @@ Everything you can do in omp's terminal UI, you can do in an Agent pane:
 | --- | --- |
 | Streamed answers, thinking, tool calls, diffs | Rendered as markdown, a collapsible *thinking* block, tool cards with inline diffs |
 | Permission prompts | Buttons on the card; `Ctrl+Enter` approves |
-| Steering: type while omp works | `Enter` while omp works injects your message into the running turn (shown as *steered*) |
+| Steering: type while omp works | `Enter` while omp works adds your message to the turn it is running (marked *added mid-turn*); omp reads it at its next step. If omp turns out to have nothing running, it is sent as a normal message |
 | Follow-up queue | `Ctrl+Enter` queues a message for when omp finishes; `Alt+Up` pulls it back to edit |
 | Model, thinking level, plan mode | Pickers in the pane's bar; `Ctrl+P` next model, `Alt+M` open the model list, `Shift+Tab` next thinking level, `Ctrl+T` thinking on/off |
 | Status line | Under the message box: model, thinking, context used, cost, plan limits (5 h / 7 d), folder |
@@ -83,7 +83,7 @@ something else. Hover over the picker to see omp's own description of each mode.
 | `Ctrl+Tab`, `Ctrl+1…9` | Switch tabs |
 | `Ctrl+=` / `Ctrl+-` | Terminal font size |
 | In terminals: `Ctrl+C` with a selection, right-click | Copy; right-click with no selection pastes |
-| In the Agent: `Enter` / `Shift+Enter` / `Esc` | Send (or steer while omp works) / newline / stop the turn |
+| In the Agent: `Enter` / `Shift+Enter` / `Esc` | Send (while omp works: add to its turn) / newline / stop the turn |
 | In the Agent: `Ctrl+Enter`, `Alt+Up` | Queue a follow-up, take the last queued message back |
 | In the Agent: `Ctrl+P`, `Alt+M`, `Shift+Tab`, `Ctrl+T` | Next model, model list, next thinking level, thinking on/off |
 | In the Agent: `Up` / `Down`, `Ctrl+R`, `F5` | History, history search, retry the last message |
