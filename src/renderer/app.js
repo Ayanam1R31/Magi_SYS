@@ -155,8 +155,14 @@
       el.setAttribute('role', 'tab');
       el.title = t.title;
       el.innerHTML = `<span class="t-idx">${i + 1}</span><span class="t-name">${esc(t.title)}</span><button class="t-close" title="Close tab">×</button>`;
-      el.addEventListener('mousedown', (e) => { if (e.button === 1) { e.preventDefault(); closeTab(t); } });
-      el.addEventListener('click', (e) => { if (e.target.closest('.t-close')) closeTab(t); else activate(t); });
+      el.addEventListener('mousedown', (e) => {
+        if (e.button === 1) { e.preventDefault(); closeTab(t); return; }
+        if (e.button === 0 && !e.target.closest('.t-close')) startDrag(e, { kind: 'tab', tab: t, label: t.title });
+      });
+      el.addEventListener('click', (e) => {
+        if (drag.justDropped) return;
+        if (e.target.closest('.t-close')) closeTab(t); else activate(t);
+      });
       nav.appendChild(el);
     });
   }
@@ -253,6 +259,9 @@
     el.querySelector('.ph-cwd').textContent = shortPath(cwd);
     el.addEventListener('mousedown', () => focusPane(pane), true);
     el.addEventListener('focusin', () => focusPane(pane, true));
+    el.querySelector('.pane-head').addEventListener('mousedown', (e) => {
+      if (e.button === 0 && !e.target.closest('.ph-btn')) startDrag(e, { kind: 'pane', pane, label: pane.title });
+    });
     el.querySelector('.pane-head').addEventListener('click', (e) => {
       const act = e.target.closest('[data-act]')?.dataset.act;
       if (act === 'close') closePane(pane);
@@ -347,6 +356,227 @@
     if (next) { tab.focused = null; focusPane(next); }
   }
 
+  // ---------- moving panes and tabs: drag a pane's header or a tab ----------
+  // Nothing is closed or restarted: the same pane objects (and their sessions) move between trees.
+  const tabOf = (pane) => state.tabs.find((t) => findPane(t, pane.id));
+  const firstPane = (node) => { let f = null; eachPane(node, (p) => { if (!f) f = p; }); return f; };
+  const contains = (node, target) => { let hit = false; eachPane(node, (p) => { if (p === target) hit = true; }); return hit; };
+
+  // Remove a tab whose panes have all moved elsewhere.
+  function dropTab(tab) {
+    tab.body.querySelectorAll('canvas.launcher-pixels').forEach(dropField);
+    tab.body.remove();
+    state.tabs.splice(state.tabs.indexOf(tab), 1);
+    if (state.active === tab) state.active = null;
+  }
+
+  // Take a pane or subtree out of its tab, keeping everything in it running.
+  function detach(tab, node) {
+    if (tab.root === node) tab.root = null;
+    else {
+      const cut = (n) => {
+        if (n.type !== 'split') return n;
+        if (n.a === node) return n.b;
+        if (n.b === node) return n.a;
+        n.a = cut(n.a); n.b = cut(n.b);
+        return n;
+      };
+      tab.root = cut(tab.root);
+    }
+    if (!tab.root) { dropTab(tab); return; }
+    if (!findPane(tab, tab.focused)) tab.focused = firstPane(tab.root).id;
+    renderTab(tab);
+  }
+
+  // Put a node beside `target` on one side, or as the whole tab when the tab is empty.
+  function insert(tab, target, node, zone) {
+    if (!tab.root) { tab.root = node; return; }
+    if (!target) target = findPane(tab, tab.focused) || firstPane(tab.root);
+    const dir = zone === 'left' || zone === 'right' ? 'row' : 'col';
+    const first = zone === 'left' || zone === 'top';
+    const wrap = (n) => {
+      if (n === target) return { type: 'split', dir, ratio: 0.5, a: first ? node : target, b: first ? target : node };
+      if (n.type === 'split') { n.a = wrap(n.a); n.b = wrap(n.b); }
+      return n;
+    };
+    tab.root = wrap(tab.root);
+  }
+
+  function swapPanes(a, b) {
+    const ta = tabOf(a);
+    const tb = tabOf(b);
+    const sw = (n) => {
+      if (n === a) return b;
+      if (n === b) return a;
+      if (n.type === 'split') { n.a = sw(n.a); n.b = sw(n.b); }
+      return n;
+    };
+    ta.root = sw(ta.root);
+    if (tb !== ta) tb.root = sw(tb.root);
+    if (ta.focused === a.id) ta.focused = b.id;
+    if (tb !== ta && tb.focused === b.id) tb.focused = a.id;
+    if (tb !== ta) renderTab(ta);
+    renderTab(tb);
+    activate(tb);
+    focusPane(a);
+  }
+
+  // Move a pane (or a whole tab's panes) next to `target` in `toTab`; toTab 'new' makes a tab.
+  function moveNode(node, fromTab, toTab, target, zone) {
+    if (target && (target === node || contains(node, target))) return;
+    if (toTab === fromTab && !target && toTab !== 'new') return;
+    detach(fromTab, node);
+    if (toTab === 'new') {
+      toTab = { id: nextId('tab'), title: 'new tab', root: null, focused: null, body: document.createElement('div') };
+      toTab.body.className = 'tab-body';
+      $('#stage').appendChild(toTab.body);
+      state.tabs.push(toTab);
+    }
+    insert(toTab, target, node, zone || 'right');
+    renderTab(toTab);
+    activate(toTab);
+    focusPane(firstPane(node));
+    status(node.type === 'pane' ? `moved ${node.title}` : 'moved panes');
+  }
+
+  // ----- the drag itself -----
+  const drag = { justDropped: false };
+  const ghost = document.createElement('div');
+  ghost.id = 'drag-ghost';
+  const zoneEl = document.createElement('div');
+  zoneEl.id = 'drop-zone';
+  document.body.append(ghost, zoneEl);
+
+  function startDrag(e, source) {
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    let active = false;
+    const move = (ev) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 6) return;
+        active = true;
+        drag.source = source;
+        drag.fromTab = source.kind === 'tab' ? source.tab : tabOf(source.pane);
+        ghost.textContent = source.kind === 'tab' ? `tab: ${source.label}` : source.label;
+        ghost.style.display = 'block';
+        document.body.classList.add('dragging-pane');
+      }
+      ev.preventDefault();
+      ghost.style.left = `${ev.clientX + 14}px`;
+      ghost.style.top = `${ev.clientY + 12}px`;
+      drag.target = dropTarget(ev);
+      showTarget(drag.target);
+    };
+    const end = (drop) => {
+      window.removeEventListener('mousemove', move, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('keydown', key, true);
+      clearTimeout(drag.hoverTimer);
+      if (!active) return;
+      ghost.style.display = 'none';
+      zoneEl.style.display = 'none';
+      document.body.classList.remove('dragging-pane');
+      document.querySelectorAll('.drop-target, .drop-before, .drop-after').forEach((x) => x.classList.remove('drop-target', 'drop-before', 'drop-after'));
+      drag.justDropped = true;
+      setTimeout(() => { drag.justDropped = false; });
+      if (drop && drag.target) performDrop(drag.source, drag.fromTab, drag.target);
+      drag.source = drag.target = null;
+    };
+    const up = () => end(true);
+    const key = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); end(false); } };
+    window.addEventListener('mousemove', move, true);
+    window.addEventListener('mouseup', up, true);
+    window.addEventListener('keydown', key, true);
+  }
+
+  function dropTarget(ev) {
+    const src = drag.source;
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    if (!el) return null;
+    const tabEl = el.closest('#tabs .tab');
+    if (tabEl) {
+      const tab = state.tabs[[...$('#tabs').children].indexOf(tabEl)];
+      // Hovering a tab switches to it, so you can drop into one of its panes.
+      if (tab && tab !== state.active && drag.hoverTab !== tab) {
+        clearTimeout(drag.hoverTimer);
+        drag.hoverTab = tab;
+        drag.hoverTimer = setTimeout(() => { if (drag.source) activate(tab); }, 450);
+      }
+      if (!tab) return null;
+      if (src.kind === 'tab') {
+        const r = tabEl.getBoundingClientRect();
+        return { type: 'reorder', tab, el: tabEl, after: ev.clientX > r.left + r.width / 2 };
+      }
+      return tab === drag.fromTab ? null : { type: 'tab', tab, el: tabEl };
+    }
+    drag.hoverTab = null;
+    clearTimeout(drag.hoverTimer);
+    if (el.closest('#new-tab')) {
+      if (src.kind === 'tab' || countPanes(drag.fromTab) < 2) return null;
+      return { type: 'newtab', el: $('#new-tab') };
+    }
+    const tab = state.active;
+    if (!tab || !el.closest('#stage')) return null;
+    if (!tab.root) return { type: 'empty', tab, rect: tab.body.getBoundingClientRect() };
+    const paneEl = el.closest('.pane');
+    if (!paneEl) return null;
+    let pane = null;
+    eachPane(tab.root, (p) => { if (p.el === paneEl) pane = p; });
+    if (!pane) return null;
+    if (src.kind === 'pane' && pane === src.pane) return null;
+    if (src.kind === 'tab' && src.tab === tab) return null;
+    const r = paneEl.getBoundingClientRect();
+    const fx = (ev.clientX - r.left) / r.width;
+    const fy = (ev.clientY - r.top) / r.height;
+    const edges = { left: fx, right: 1 - fx, top: fy, bottom: 1 - fy };
+    const [side, dist] = Object.entries(edges).sort((a, b) => a[1] - b[1])[0];
+    const zone = dist < 0.3 || src.kind === 'tab' ? side : 'center';
+    return { type: 'pane', tab, pane, zone, rect: r };
+  }
+
+  function showTarget(t) {
+    document.querySelectorAll('.drop-target, .drop-before, .drop-after').forEach((x) => x.classList.remove('drop-target', 'drop-before', 'drop-after'));
+    zoneEl.style.display = 'none';
+    if (!t) return;
+    if (t.type === 'reorder') { t.el.classList.add(t.after ? 'drop-after' : 'drop-before'); return; }
+    if (t.el) { t.el.classList.add('drop-target'); return; }
+    let { left, top, width, height } = t.rect;
+    let label = 'move here';
+    if (t.type === 'pane') {
+      if (t.zone === 'left') width /= 2;
+      else if (t.zone === 'right') { left += width / 2; width /= 2; }
+      else if (t.zone === 'top') height /= 2;
+      else if (t.zone === 'bottom') { top += height / 2; height /= 2; }
+      label = t.zone === 'center' ? 'swap' : '';
+    }
+    Object.assign(zoneEl.style, { display: 'flex', left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
+    zoneEl.textContent = label;
+  }
+
+  function performDrop(src, fromTab, t) {
+    if (!state.tabs.includes(fromTab)) return;
+    if (t.type === 'reorder') {
+      const from = state.tabs.indexOf(src.tab);
+      state.tabs.splice(from, 1);
+      let to = state.tabs.indexOf(t.tab);
+      if (to < 0) to = state.tabs.length; else if (t.after) to++;
+      state.tabs.splice(to, 0, src.tab);
+      renderTabs();
+      activate(src.tab);
+      return;
+    }
+    const node = src.kind === 'tab' ? src.tab.root : src.pane;
+    if (!node) return; // an empty tab has nothing to move into a pane
+    if (t.type === 'tab') return moveNode(node, fromTab, t.tab, null, 'right');
+    if (t.type === 'newtab') return moveNode(node, fromTab, 'new', null);
+    if (t.type === 'empty') return moveNode(node, fromTab, t.tab, null);
+    if (t.type === 'pane') {
+      if (t.zone === 'center' && src.kind === 'pane') return swapPanes(src.pane, t.pane);
+      return moveNode(node, fromTab, t.tab, t.pane, t.zone);
+    }
+    return undefined;
+  }
+
   function renderPaneList() {
     const tab = state.active;
     const ul = $('#pane-list');
@@ -402,6 +632,13 @@
     { glyph: '▚', label: 'Motion: full', key: '', run: () => setMotion('full') },
     { glyph: '▚', label: 'Motion: reduced', key: '', run: () => setMotion('reduced') },
     { glyph: '▚', label: 'Motion: off', key: '', run: () => setMotion('none') },
+    ...(focused() ? state.tabs.filter((t) => t !== state.active).map((t) => ({
+      glyph: '⇥', label: `Move pane to tab: ${t.title}`, key: '', run: () => moveNode(focused(), state.active, t, null, 'right'),
+    })) : []),
+    ...(focused() && countPanes(state.active) > 1 ? [{ glyph: '⇥', label: 'Move pane to a new tab', key: '', run: () => moveNode(focused(), state.active, 'new', null) }] : []),
+    ...(focused() ? state.tabs.filter((t) => t !== state.active && t.root).map((t) => ({
+      glyph: '◫', label: `Bring tab here, side by side: ${t.title}`, key: '', run: () => moveNode(t.root, t, state.active, focused(), 'right'),
+    })) : []),
     ...state.tabs.map((t, i) => ({ glyph: String(i + 1), label: `Go to tab: ${t.title}`, key: i < 9 ? `Ctrl+${i + 1}` : '', run: () => activate(t) })),
   ];
 

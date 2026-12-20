@@ -92,7 +92,12 @@ something else. Hover over the picker to see omp's own description of each mode.
 | In the Agent: `Alt+Shift+C`, `Ctrl+Home` / `Ctrl+End` | Copy the message box, top / bottom of the transcript |
 | In the Agent: hold `Space` | Talk; release to finish, `Esc` to cancel |
 
-Drag the gaps between panes to resize them. Click **folder** in the sidebar to choose the working
+Drag the gaps between panes to resize them. To rearrange, drag a pane by its header (or a whole
+tab by its tab): drop it on the left, right, top or bottom edge of another pane to split there, in
+the middle to swap the two, on a tab to move it into that tab (hovering a tab switches to it), or
+on **+** to give it its own tab. Dragging tabs along the tab bar reorders them. The palette has the
+same moves as commands (**Move pane to tab**, **Bring tab here, side by side**). Sessions keep
+running through every move. Click **folder** in the sidebar to choose the working
 folder that new panes open in. To turn the pixel animation down or off, run **Motion** from the
 palette; MAGI_SYS also follows the Windows "reduce motion" setting.
 

@@ -507,3 +507,23 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 3p
 .dict-status { color: var(--orange); }
 .dict-status.recording::before { background: var(--orange); }
 .agent-composer.dictating .composer-box { border-color: rgba(245,163,92,.6); box-shadow: 0 0 0 1px var(--orange-dim); }
+
+/* ---------- dragging panes and tabs ---------- */
+.pane-head { cursor: grab; }
+.pane-head .ph-btn { cursor: pointer; }
+body.dragging-pane, body.dragging-pane * { cursor: grabbing !important; user-select: none !important; }
+#drag-ghost {
+  position: fixed; display: none; z-index: 1000; pointer-events: none; max-width: 280px;
+  padding: 4px 10px; font: 11px var(--mono); color: var(--white); background: #161616;
+  border: 1px solid var(--line-2); border-radius: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#drop-zone {
+  position: fixed; display: none; z-index: 999; pointer-events: none; align-items: center; justify-content: center;
+  background: rgba(124,183,255,.10); border: 1px dashed rgba(124,183,255,.7); border-radius: 6px;
+  font: 11px var(--mono); color: var(--blue); transition: left .08s, top .08s, width .08s, height .08s;
+}
+@media (prefers-reduced-motion: reduce) { #drop-zone { transition: none; } }
+.tab.drop-target, #new-tab.drop-target { border-color: var(--blue); color: var(--white); background: rgba(124,183,255,.12); }
+.tab.drop-before { box-shadow: inset 2px 0 0 var(--blue); }
+.tab.drop-after { box-shadow: inset -2px 0 0 var(--blue); }
