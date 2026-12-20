@@ -4,7 +4,7 @@ A neoterminal workspace for [omp](https://omp.sh) (oh-my-pi) on Windows.
 
 It gives omp a better home than a bare PowerShell window: tabs, split panes, a command palette,
 and a native **Agent** block that draws omp's conversation, tool calls, diffs and permission
-prompts as real UI instead of terminal text. It's styled in greys and white, and the launcher has
+prompts as real UI instead of terminal text. It's styled in greys and white with orange and blue accents, and the launcher has
 an animated, dithered pixel gradient.
 
 ![MAGI_SYS launcher](docs/launcher.png)

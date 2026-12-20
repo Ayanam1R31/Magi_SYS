@@ -589,7 +589,8 @@
         if (sel.selectedOptions[0]) name = sel.selectedOptions[0].textContent;
       }
       const label = sel && sel.dataset.category === 'thought_level' ? 'thinking' : configId;
-      this._sys(`${label} → ${name}`);
+      const d = this._sys('');
+      d.innerHTML = `${esc(label)} <span class="s-arrow">→</span> <span class="s-val">${esc(name)}</span>`;
       this._drawStatus();
     }
 
@@ -1403,7 +1404,7 @@
         const filled = Math.round((pct / 100) * cells);
         parts.push(`<span class="st-ctx" title="context: ${this.usage.used.toLocaleString()} of ${this.usage.size.toLocaleString()} tokens"><span class="st-bar">${'▮'.repeat(filled)}${'▯'.repeat(cells - filled)}</span> ${pct < 10 ? pct.toFixed(1) : Math.round(pct)}% of ${fmtTokens(this.usage.size)}</span>`);
       }
-      if (this.usage && this.usage.cost && this.usage.cost.amount) parts.push(`<span title="spent in this session">$${this.usage.cost.amount.toFixed(this.usage.cost.amount < 1 ? 3 : 2)}</span>`);
+      if (this.usage && this.usage.cost && this.usage.cost.amount) parts.push(`<span class="st-cost" title="spent in this session">$${this.usage.cost.amount.toFixed(this.usage.cost.amount < 1 ? 3 : 2)}</span>`);
       const reports = (this.limits || []).filter((r) => (r.limits || []).some((l) => l.amount && typeof l.amount.usedFraction === 'number'));
       for (const rep of reports) {
         let first = true;
