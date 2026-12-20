@@ -493,41 +493,7 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 3p
 .agent-composer.dictating .composer-box { border-color: #8a8a8a; box-shadow: 0 0 0 1px rgba(255,255,255,.08); }
 .agent-composer.dictating textarea { caret-color: transparent; }
 
-/* ---------- accents: orange for you and for attention, blue for structure and omp's state ---------- */
-.msg.user { border-left-color: var(--orange); }
-.msg.user .u-tag { color: var(--orange); border-color: rgba(245,163,92,.45); }
-.msg.assistant h1, .msg.assistant h2, .msg.assistant h3 { color: var(--blue); }
-.msg.assistant strong { color: var(--orange); font-weight: 600; }
-.msg.assistant code { color: #ffc591; }
-.msg.assistant pre code { color: var(--fg-2); }
-.msg.assistant a { color: var(--blue); text-decoration-color: rgba(124,183,255,.45); }
-.msg.assistant li::marker { color: var(--blue); }
-.msg.assistant blockquote { border-left-color: rgba(124,183,255,.45); }
-.msg.assistant th { color: var(--blue); font-weight: 600; }
-.msg.thought summary { color: var(--dim); }
-.msg.thought summary::before { color: var(--blue); }
-.msg.system .s-arrow { color: var(--faint); }
-.msg.system .s-val { color: var(--blue); }
-.msg.system.hotkeys kbd { color: var(--orange); }
-
-.tool-head .t-kind { color: var(--blue); }
-.tool.in_progress .t-status, .tool.pending .t-status { color: var(--orange); }
-.tool.in_progress { border-color: rgba(245,163,92,.35); }
-.tool.completed .t-status { color: var(--faint); }
-.tool.bang .t-kind { color: var(--orange); }
-.diff .d-path { color: var(--blue); }
-
-.perm { border-left: 2px solid var(--orange); }
-.perm .perm-title { color: var(--orange); }
-.perm.done { border-left-color: var(--line-2); }
-.perm.done .perm-title { color: var(--dim); }
-
-.agent-plan .pl-row.in_progress { color: var(--orange); }
-.agent-plan .pl-row.completed span:first-child { color: var(--blue); text-decoration: none; }
-
-.dot.busy { background: var(--orange); box-shadow: 0 0 6px rgba(245,163,92,.6); }
-.agent-bar .a-status { color: var(--fg-2); }
-
+/* ---------- accents: only along the bottom (status line, message box, menus); the conversation stays grey ---------- */
 .agent-status .st-model { color: var(--blue); }
 .agent-status .st-bar { color: var(--blue); }
 .agent-status .st-cost { color: var(--orange); }
@@ -536,9 +502,6 @@ kbd { font: 10px var(--mono); border: 1px solid var(--line-2); border-radius: 3p
 .slash-menu li.sel .s-name { color: var(--orange); }
 .chip .c-glyph { color: var(--orange); }
 .agent-queue .q-title { color: var(--orange); }
-.sp-list li.current { border-left-color: var(--orange); }
-.sp-scope.on { color: var(--blue); border-color: rgba(124,183,255,.5); }
-::highlight(magi-find-current) { background: var(--orange); color: #000; }
 
 .composer-row .a-mic.on { background: var(--orange); border-color: var(--orange); color: #000; }
 .dict-status { color: var(--orange); }
