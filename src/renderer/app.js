@@ -58,6 +58,28 @@
   }, 1000);
 
   // ---------- tabs ----------
+  // A tab shows the name you gave it, otherwise the title of its focused pane.
+  const tabLabel = (t) => t.name || t.title;
+  let lastTabClick = null; // for double-click to rename (the first click re-renders the tab bar)
+
+  function renameTab(tab) {
+    if (!tab) return;
+    state.renaming = tab;
+    renderTabs();
+  }
+
+  function finishRename(tab, value) {
+    if (state.renaming !== tab) return;
+    state.renaming = null;
+    if (value !== null) {
+      const name = String(value).replace(/\s+/g, ' ').trim().slice(0, 40);
+      tab.name = name || undefined;
+      status(name ? `tab named "${name}"` : 'tab name cleared');
+    }
+    renderTabs();
+    const f = findPane(tab, tab.focused);
+    if (f && tab === state.active) f.block.focus();
+  }
   function newTab(kind) {
     const tab = { id: nextId('tab'), title: 'new tab', root: null, focused: null, body: document.createElement('div') };
     tab.body.className = 'tab-body';
@@ -104,7 +126,7 @@
       const tabs = state.tabs.map((t) => {
         const ids = [];
         eachPane(t.root, (p) => ids.push(p.id));
-        return { title: t.title, focused: Math.max(0, ids.indexOf(t.focused)), root: serialize(t.root) };
+        return { title: t.title, name: t.name, focused: Math.max(0, ids.indexOf(t.focused)), root: serialize(t.root) };
       });
       window.magi.daemon.saveLayout({ v: 1, active: state.tabs.indexOf(state.active), tabs });
     }, 250);
@@ -128,7 +150,7 @@
     if (!found) return false; // nothing survived (the daemon was restarted): start clean
     state.restoring = true;
     for (const t of layout.tabs) {
-      const tab = { id: nextId('tab'), title: t.title || 'new tab', root: deserialize(t.root), focused: null, body: document.createElement('div') };
+      const tab = { id: nextId('tab'), title: t.title || 'new tab', name: t.name || undefined, root: deserialize(t.root), focused: null, body: document.createElement('div') };
       tab.body.className = 'tab-body';
       $('#stage').appendChild(tab.body);
       state.tabs.push(tab);
@@ -148,20 +170,51 @@
   function renderTabs() {
     saveLayout();
     const nav = $('#tabs');
+    // Keep what is being typed into a tab's name when the bar re-renders (pane titles change often).
+    const old = nav.querySelector('.t-edit');
+    const carry = old ? { value: old.value, a: old.selectionStart, b: old.selectionEnd } : null;
+    if (old) old.dataset.gone = '1';
     nav.innerHTML = '';
     state.tabs.forEach((t, i) => {
       const el = document.createElement('div');
       el.className = `tab${t === state.active ? ' active' : ''}`;
       el.setAttribute('role', 'tab');
-      el.title = t.title;
-      el.innerHTML = `<span class="t-idx">${i + 1}</span><span class="t-name">${esc(t.title)}</span><button class="t-close" title="Close tab">×</button>`;
+      el.title = `${tabLabel(t)}\nDouble-click to rename`;
+      el.innerHTML = `<span class="t-idx">${i + 1}</span><span class="t-name">${esc(tabLabel(t))}</span><button class="t-close" title="Close tab">×</button>`;
+      if (state.renaming === t) {
+        el.classList.add('renaming');
+        const input = document.createElement('input');
+        input.className = 't-edit';
+        input.value = carry ? carry.value : tabLabel(t);
+        input.placeholder = t.title;
+        input.spellcheck = false;
+        input.setAttribute('aria-label', 'Tab name (empty to go back to the automatic name)');
+        input.addEventListener('mousedown', (e) => e.stopPropagation());
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') { e.preventDefault(); finishRename(t, input.value); }
+          else if (e.key === 'Escape') { e.preventDefault(); finishRename(t, null); }
+        });
+        input.addEventListener('blur', () => { if (!input.dataset.gone) finishRename(t, input.value); });
+        el.querySelector('.t-name').replaceWith(input);
+        // Focus once the tab is in the page (it is appended below).
+        queueMicrotask(() => {
+          input.focus();
+          if (carry) input.setSelectionRange(carry.a, carry.b); else input.select();
+        });
+      }
       el.addEventListener('mousedown', (e) => {
         if (e.button === 1) { e.preventDefault(); closeTab(t); return; }
-        if (e.button === 0 && !e.target.closest('.t-close')) startDrag(e, { kind: 'tab', tab: t, label: t.title });
+        if (e.button === 0 && !e.target.closest('.t-close') && state.renaming !== t) startDrag(e, { kind: 'tab', tab: t, label: tabLabel(t) });
       });
       el.addEventListener('click', (e) => {
-        if (drag.justDropped) return;
-        if (e.target.closest('.t-close')) closeTab(t); else activate(t);
+        if (drag.justDropped || state.renaming === t) return;
+        if (e.target.closest('.t-close')) { closeTab(t); return; }
+        const now = Date.now();
+        if (lastTabClick && lastTabClick.tab === t && now - lastTabClick.at < 450) { lastTabClick = null; renameTab(t); return; }
+        lastTabClick = { tab: t, at: now };
+        activate(t);
       });
       nav.appendChild(el);
     });
@@ -624,6 +677,8 @@
     { glyph: '⊟', label: 'Split pane down', key: 'Ctrl+Shift+E', run: () => focused() && split(focused(), 'col') },
     { glyph: '×', label: 'Close pane', key: 'Ctrl+Shift+W', run: () => focused() && closePane(focused()) },
     { glyph: '×', label: 'Close tab', key: '', run: () => closeTab(state.active) },
+    { glyph: '✎', label: 'Rename tab…', key: 'double-click tab', run: () => renameTab(state.active) },
+    ...(state.active && state.active.name ? [{ glyph: '✎', label: 'Clear tab name (use the pane title)', key: '', run: () => { state.active.name = undefined; renderTabs(); } }] : []),
     { glyph: '⌂', label: 'Change working folder…', key: '', run: pickCwd },
     { glyph: '↘', label: 'Close window (sessions keep running)', key: '', run: () => window.close() },
     { glyph: '⏻', label: 'End all sessions and quit', key: '', run: endAll },
@@ -633,13 +688,13 @@
     { glyph: '▚', label: 'Motion: reduced', key: '', run: () => setMotion('reduced') },
     { glyph: '▚', label: 'Motion: off', key: '', run: () => setMotion('none') },
     ...(focused() ? state.tabs.filter((t) => t !== state.active).map((t) => ({
-      glyph: '⇥', label: `Move pane to tab: ${t.title}`, key: '', run: () => moveNode(focused(), state.active, t, null, 'right'),
+      glyph: '⇥', label: `Move pane to tab: ${tabLabel(t)}`, key: '', run: () => moveNode(focused(), state.active, t, null, 'right'),
     })) : []),
     ...(focused() && countPanes(state.active) > 1 ? [{ glyph: '⇥', label: 'Move pane to a new tab', key: '', run: () => moveNode(focused(), state.active, 'new', null) }] : []),
     ...(focused() ? state.tabs.filter((t) => t !== state.active && t.root).map((t) => ({
-      glyph: '◫', label: `Bring tab here, side by side: ${t.title}`, key: '', run: () => moveNode(t.root, t, state.active, focused(), 'right'),
+      glyph: '◫', label: `Bring tab here, side by side: ${tabLabel(t)}`, key: '', run: () => moveNode(t.root, t, state.active, focused(), 'right'),
     })) : []),
-    ...state.tabs.map((t, i) => ({ glyph: String(i + 1), label: `Go to tab: ${t.title}`, key: i < 9 ? `Ctrl+${i + 1}` : '', run: () => activate(t) })),
+    ...state.tabs.map((t, i) => ({ glyph: String(i + 1), label: `Go to tab: ${tabLabel(t)}`, key: i < 9 ? `Ctrl+${i + 1}` : '', run: () => activate(t) })),
   ];
 
   const pal = { el: $('#palette'), input: $('#palette-input'), list: $('#palette-list'), items: [], sel: 0, back: null };

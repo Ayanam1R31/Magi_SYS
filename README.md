@@ -92,6 +92,9 @@ something else. Hover over the picker to see omp's own description of each mode.
 | In the Agent: `Alt+Shift+C`, `Ctrl+Home` / `Ctrl+End` | Copy the message box, top / bottom of the transcript |
 | In the Agent: hold `Space` | Talk; release to finish, `Esc` to cancel |
 
+Double-click a tab (or run **Rename tab** from the palette) to name it; an empty name goes back to
+following the focused pane's title. Names are kept when you close and reopen the window.
+
 Drag the gaps between panes to resize them. To rearrange, drag a pane by its header (or a whole
 tab by its tab): drop it on the left, right, top or bottom edge of another pane to split there, in
 the middle to swap the two, on a tab to move it into that tab (hovering a tab switches to it), or

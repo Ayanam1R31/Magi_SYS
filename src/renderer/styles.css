@@ -527,3 +527,10 @@ body.dragging-pane, body.dragging-pane * { cursor: grabbing !important; user-sel
 .tab.drop-target, #new-tab.drop-target { border-color: var(--blue); color: var(--white); background: rgba(124,183,255,.12); }
 .tab.drop-before { box-shadow: inset 2px 0 0 var(--blue); }
 .tab.drop-after { box-shadow: inset -2px 0 0 var(--blue); }
+
+/* ---------- renaming tabs ---------- */
+.tab .t-edit {
+  width: 140px; min-width: 60px; font: inherit; color: var(--white); background: #0b0b0b;
+  border: 1px solid var(--line-2); border-radius: 3px; padding: 0 4px; outline: none;
+}
+.tab .t-edit:focus { border-color: #6a6a6a; }
